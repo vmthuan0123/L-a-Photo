@@ -71,7 +71,6 @@ struct ContentView: View {
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
 
-    // Zoom & Pan states
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -121,7 +120,7 @@ struct ContentView: View {
                             selectedTab = .camera
                         } label: {
                             Image(systemName: tetherManager.isConnected ? "cable.connector.horizontal" : "camera.badge.ellipsis")
-                                .foregroundStyle(tetherManager.isConnected ? .green : .yellow)
+                                .foregroundStyle(tetherManager.isConnected ? .green : .orange)
                         }
                         Button {
                             exportCurrentPhoto()
@@ -231,111 +230,118 @@ struct ContentView: View {
                             }
                     )
 
-                // Top & Bottom overlays (including Undo / Redo)
-                VStack {
-                    HStack(spacing: 8) {
-                        if tetherManager.isConnected {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 8, height: 8)
-                                Text(tetherManager.connectedCameraName ?? "USB")
-                                    .font(.caption2.bold())
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        if loadedImages.count > 1 {
-                            Text("\(currentIndex + 1)/\(loadedImages.count)")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        if zoomScale > 1.05 {
-                            Button {
-                                withAnimation(.spring(response: 0.25)) { resetZoom() }
-                            } label: {
-                                Text(String(format: "%.1fx", zoomScale))
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(Color.orange, in: Capsule())
-                                    .foregroundStyle(.black)
-                            }
-                        }
-                        Spacer()
-                        Text(isShowingOriginal ? "ẢNH GỐC" : "Giữ xem gốc")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { _ in isShowingOriginal = true }
-                                    .onEnded { _ in isShowingOriginal = false }
-                            )
-                    }
-                    .padding(12)
-
-                    Spacer()
-
-                    HStack(spacing: 16) {
-                        Button {
-                            performUndo()
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 36, height: 36)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .foregroundStyle(undoStack.isEmpty ? .gray.opacity(0.45) : .white)
-                        }
-                        .disabled(undoStack.isEmpty)
-
-                        Button {
-                            performRedo()
-                        } label: {
-                            Image(systemName: "arrow.uturn.forward")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 36, height: 36)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .foregroundStyle(redoStack.isEmpty ? .gray.opacity(0.45) : .white)
-                        }
-                        .disabled(redoStack.isEmpty)
-
-                        Spacer()
-
-                        if aiSubjectDetected {
-                            Label("AI Chủ thể", systemImage: "person.fill.checkmark")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.green.opacity(0.25), in: Capsule())
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-                }
+                previewOverlays
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: tetherManager.isConnected ? "cable.connector" : "camera.filters")
-                        .font(.system(size: 44))
-                        .foregroundStyle(tetherManager.isConnected ? .green : .secondary)
-                    Text(
-                        tetherManager.isConnected
-                        ? "Đã nối \(tetherManager.connectedCameraName ?? "máy ảnh"). Bấm chụp để nhận ảnh ngay!"
-                        : "Chọn ảnh hoặc cắm cáp Fujifilm X-T2 để chụp & áp màu trực tiếp"
-                    )
-                    .font(.subheadline)
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 24)
-                }
+                emptyCanvasView
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var previewOverlays: some View {
+        VStack {
+            HStack(spacing: 8) {
+                if tetherManager.isConnected {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 8, height: 8)
+                        Text(tetherManager.connectedCameraName ?? "USB")
+                            .font(.caption2.bold())
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+                if loadedImages.count > 1 {
+                    Text("\(currentIndex + 1)/\(loadedImages.count)")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                if zoomScale > 1.05 {
+                    Button {
+                        withAnimation(.spring(response: 0.25)) { resetZoom() }
+                    } label: {
+                        Text(String(format: "%.1fx", zoomScale))
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.orange, in: Capsule())
+                            .foregroundStyle(.black)
+                    }
+                }
+                Spacer()
+                Text(isShowingOriginal ? "ẢNH GỐC" : "Giữ xem gốc")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in isShowingOriginal = true }
+                            .onEnded { _ in isShowingOriginal = false }
+                    )
+            }
+            .padding(12)
+
+            Spacer()
+
+            HStack(spacing: 16) {
+                Button {
+                    performUndo()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(undoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                }
+                .disabled(undoStack.isEmpty)
+
+                Button {
+                    performRedo()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .foregroundStyle(redoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                }
+                .disabled(redoStack.isEmpty)
+
+                Spacer()
+
+                if aiSubjectDetected {
+                    Label("AI Chủ thể", systemImage: "person.fill.checkmark")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.green.opacity(0.25), in: Capsule())
+                        .foregroundStyle(.green)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var emptyCanvasView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: tetherManager.isConnected ? "cable.connector" : "camera.filters")
+                .font(.system(size: 44))
+                .foregroundStyle(tetherManager.isConnected ? .green : .secondary)
+            Text(
+                tetherManager.isConnected
+                ? "Đã nối \(tetherManager.connectedCameraName ?? "máy ảnh"). Bấm chụp để nhận ảnh ngay!"
+                : "Chọn ảnh hoặc cắm cáp Fujifilm X-T2 để chụp & áp màu trực tiếp"
+            )
+            .font(.subheadline)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 24)
+        }
     }
 
     private var tabBar: some View {
@@ -368,338 +374,371 @@ struct ContentView: View {
     private var controlsPanel: some View {
         Group {
             switch selectedTab {
-            case .presets:
-                VStack(alignment: .leading, spacing: 10) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(ColorPreset.builtIn) { preset in
-                                presetPill(name: preset.name, targetSettings: preset.settings)
-                            }
-                            ForEach(savedPresets) { userPreset in
-                                presetPill(name: userPreset.name, targetSettings: userPreset.settings)
-                            }
-                        }
-                        .padding(.horizontal)
-                    }
-                    HStack(spacing: 10) {
-                        Button {
-                            showDocumentPicker = true
-                        } label: {
-                            Label("Nhập .XMP / .CUBE", systemImage: "folder.badge.plus")
-                                .font(.caption.bold())
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.black)
-                        }
-                        if !savedPresets.isEmpty {
-                            Button {
-                                savedPresets.removeAll()
-                                persistSavedPresets()
-                            } label: {
-                                Text("Xóa preset nhập")
-                                    .font(.caption)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
-                                    .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-                .padding(.vertical, 12)
-
-            case .adjust:
-                ScrollView {
-                    VStack(spacing: 12) {
-                        decimalSliderRow("Phơi sáng", value: $settings.exposure, range: -2...2)
-                        decimalSliderRow("Tương phản", value: $settings.contrast, range: 0.5...1.5)
-                        decimalSliderRow("Nhiệt độ màu", value: $settings.temperature, range: -100...100)
-                        decimalSliderRow("Sắc thái (Tint)", value: $settings.tint, range: -100...100)
-                        decimalSliderRow("Độ bão hòa", value: $settings.saturation, range: 0...2)
-                        decimalSliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
-                        decimalSliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
-                        decimalSliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
-                        Button("Đặt lại tất cả") {
-                            pushUndoSnapshot()
-                            settings = .default
-                            selectedPresetName = "Ảnh gốc"
-                            activeLUT = nil
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.top, 4)
-                    }
-                    .padding()
-                }
-
-            case .skin:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        // AI Subject Skin Header
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Màu da tự động (AI Chủ thể)")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(.white)
-                                Text(
-                                    aiSubjectDetected
-                                    ? "AI đã tách chủ thể — chỉ chỉnh trên vùng da, giữ nguyên 100% nền."
-                                    : (currentOriginal == nil
-                                        ? "Chọn ảnh chân dung để AI nhận diện chủ thể & vùng da."
-                                        : "AI chưa phát hiện người trong ảnh nên không chỉnh nền.")
-                                )
-                                .font(.caption2)
-                                .foregroundStyle(aiSubjectDetected ? .green : .secondary)
-                            }
-                            Spacer()
-                            Toggle("", isOn: Binding(
-                                get: { settings.skinAutoEnabled },
-                                set: { newVal in
-                                    pushUndoSnapshot()
-                                    settings.skinAutoEnabled = newVal
-                                }
-                            ))
-                            .labelsHidden()
-                            .tint(.orange)
-                        }
-
-                        // 2 Main skin style tabs
-                        HStack(spacing: 0) {
-                            skinModeButton("Sáng trong – hồng đào") {
-                                applySkinPreset(
-                                    style: "Sáng trong – hồng đào",
-                                    master: 75, smooth: 70, tone: -25, even: 50,
-                                    bright: 24, sat: -5, glow: 18, shine: 20, dark: 25,
-                                    contrast: 8, fine: -20, mid: 50, coarse: 25
-                                )
-                            }
-                            skinModeButton("Tự nhiên") {
-                                applySkinPreset(
-                                    style: "Tự nhiên",
-                                    master: 65, smooth: 45, tone: 0, even: 30,
-                                    bright: 10, sat: 0, glow: 5, shine: 15, dark: 15,
-                                    contrast: 5, fine: -10, mid: 30, coarse: 10
-                                )
-                            }
-                        }
-                        .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 10))
-
-                        // 3 Quick skin preset pills
-                        HStack(spacing: 8) {
-                            quickSkinPill("Mặc định") {
-                                pushUndoSnapshot()
-                                resetSkinOnly()
-                            }
-                            quickSkinPill("Da sứ Hàn / Trung") {
-                                applySkinPreset(
-                                    style: "Da sứ Hàn / Trung",
-                                    master: 85, smooth: 85, tone: -35, even: 65,
-                                    bright: 38, sat: -12, glow: 25, shine: 25, dark: 35,
-                                    contrast: 6, fine: -30, mid: 60, coarse: 35
-                                )
-                            }
-                            quickSkinPill("Hồng tự nhiên") {
-                                applySkinPreset(
-                                    style: "Hồng tự nhiên",
-                                    master: 70, smooth: 55, tone: -18, even: 40,
-                                    bright: 15, sat: 8, glow: 12, shine: 15, dark: 20,
-                                    contrast: 10, fine: -15, mid: 40, coarse: 15
-                                )
-                            }
-                        }
-
-                        // Core skin sliders
-                        intSliderRow("Mức độ", value: $settings.skinMasterLevel, range: 0...100)
-                        intSliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...100)
-                        intSliderRow("Sắc da (Hồng ↔ Vàng)", value: $settings.skinToneShift, range: -100...100)
-                        intSliderRow("Đều màu", value: $settings.skinEvenness, range: 0...100)
-                        intSliderRow("Độ sáng da", value: $settings.skinBrighten, range: -100...100)
-                        intSliderRow("Độ đậm màu da", value: $settings.skinSaturation, range: -100...100)
-                        intSliderRow("Glow da", value: $settings.skinGlow, range: 0...100)
-                        intSliderRow("Giảm bóng dầu", value: $settings.skinReduceShine, range: 0...100)
-                        intSliderRow("Giảm quầng thâm", value: $settings.skinDarkCircles, range: 0...100)
-                        intSliderRow("Tương phản da", value: $settings.skinContrast, range: -100...100)
-
-                        Text("LÀM MỊN 3 DẢI TẦN SỐ")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 6)
-
-                        intSliderRow("Chi tiết mịn", value: $settings.skinFineDetail, range: -100...100)
-                        intSliderRow("Dải giữa (mụn, sần)", value: $settings.skinMidBand, range: -100...100)
-                        intSliderRow("Dải thô (loang)", value: $settings.skinCoarseBand, range: -100...100)
-                        intSliderRow("Vùng tối da", value: $settings.skinShadows, range: -100...100)
-                        intSliderRow("Vùng sáng da", value: $settings.skinHighlights, range: -100...100)
-                        intSliderRow("Độ mềm viền", value: $settings.skinMaskFeather, range: 0...100)
-                    }
-                    .padding()
-                }
-
-            case .body:
-                ScrollView {
-                    VStack(spacing: 12) {
-                        decimalSliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
-                        if settings.legStretch > 0.01 {
-                            decimalSliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
-                        }
-                        decimalSliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
-                        decimalSliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
-                        if settings.waistSlim > 0.01 {
-                            decimalSliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
-                        }
-                        decimalSliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
-                        Button("Đặt lại chỉnh dáng") {
-                            pushUndoSnapshot()
-                            settings.legStretch = 0
-                            settings.legLinePosition = 0.58
-                            settings.bodySlim = 0
-                            settings.waistSlim = 0
-                            settings.waistPosition = 0.48
-                            settings.faceSlim = 0
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.top, 4)
-                    }
-                    .padding()
-                }
-
-            case .lut:
-                VStack(spacing: 14) {
-                    Button {
-                        showDocumentPicker = true
-                    } label: {
-                        Label("Nhập file LUT (.cube) hoặc Lightroom (.xmp)", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundStyle(.black)
-                            .font(.subheadline.bold())
-                    }
-                    if let lut = activeLUT {
-                        HStack {
-                            Text("LUT đang dùng: \(lut.name)")
-                                .font(.footnote)
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Button("Gỡ LUT") {
-                                activeLUT = nil
-                                refreshPreview()
-                            }
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                        }
-                        decimalSliderRow("Cường độ LUT", value: $settings.lutIntensity, range: 0...1)
-                    } else {
-                        Text("Hỗ trợ 3D LUT .cube và preset Lightroom .xmp (tự lưu vào mục Preset).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding()
-
-            case .camera:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            Circle()
-                                .fill(tetherManager.isConnected ? Color.green : Color.orange)
-                                .frame(width: 10, height: 10)
-                            Text(tetherManager.statusText)
-                                .font(.caption)
-                                .foregroundStyle(.white)
-                            Spacer()
-                        }
-
-                        Text("Preset đang gắn sẵn: \(armedRecipeSummary)")
-                            .font(.caption.bold())
-                            .foregroundStyle(.orange)
-
-                        Text(tetherManager.debugLog)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.cyan)
-
-                        Toggle("Tự áp Preset/LUT khi chụp", isOn: $tetherManager.autoApplyPreset)
-                            .font(.footnote)
-                            .tint(.orange)
-
-                        Toggle("Tự lưu ảnh vào Photos (tắt để tự bấm xuất)", isOn: $tetherManager.autoSaveToPhotos)
-                            .font(.footnote)
-                            .tint(.orange)
-
-                        HStack(spacing: 10) {
-                            Button {
-                                tetherManager.startScanning()
-                            } label: {
-                                Label("Quét cáp USB", systemImage: "arrow.clockwise")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 10))
-                                    .foregroundStyle(.white)
-                            }
-                            Button {
-                                tetherManager.importLatestPhotoFromCamera()
-                            } label: {
-                                Label("Lấy ảnh mới nhất", systemImage: "tray.and.arrow.down")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
-                                    .foregroundStyle(.black)
-                            }
-                            .disabled(!tetherManager.isConnected)
-                        }
-
-                        if tetherManager.receivedCount > 0 {
-                            Text("Đã nhận qua cáp: \(tetherManager.receivedCount) ảnh")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding()
-                }
-
-            case .batch:
-                VStack(spacing: 12) {
-                    if loadedImages.count > 1 {
-                        HStack {
-                            Button("Ảnh trước") {
-                                currentIndex = max(0, currentIndex - 1)
-                            }
-                            .disabled(currentIndex == 0)
-                            Spacer()
-                            Text("Đang xem ảnh \(currentIndex + 1) / \(loadedImages.count)")
-                                .font(.footnote)
-                            Spacer()
-                            Button("Ảnh sau") {
-                                currentIndex = min(loadedImages.count - 1, currentIndex + 1)
-                            }
-                            .disabled(currentIndex >= loadedImages.count - 1)
-                        }
-                    }
-                    Button {
-                        exportAllPhotos()
-                    } label: {
-                        Label(
-                            isExporting ? "Đang xuất hàng loạt..." : "Áp công thức & Lưu tất cả (\(loadedImages.count) ảnh)",
-                            systemImage: "square.stack.3d.up.fill"
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.black)
-                        .font(.subheadline.bold())
-                    }
-                    .disabled(loadedImages.isEmpty || isExporting)
-                }
-                .padding()
+            case .presets: presetsPanel
+            case .adjust: adjustPanel
+            case .skin: skinPanel
+            case .body: bodyPanel
+            case .lut: lutPanel
+            case .camera: cameraPanel
+            case .batch: batchPanel
             }
         }
         .frame(height: 270)
         .background(Color(white: 0.1))
+    }
+
+    private var presetsPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(ColorPreset.builtIn) { preset in
+                        presetPill(name: preset.name, targetSettings: preset.settings)
+                    }
+                    ForEach(savedPresets) { userPreset in
+                        presetPill(name: userPreset.name, targetSettings: userPreset.settings)
+                    }
+                }
+                .padding(.horizontal)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    showDocumentPicker = true
+                } label: {
+                    Label("Nhập .XMP / .CUBE", systemImage: "folder.badge.plus")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.black)
+                }
+                if !savedPresets.isEmpty {
+                    Button {
+                        savedPresets.removeAll()
+                        persistSavedPresets()
+                    } label: {
+                        Text("Xóa preset nhập")
+                            .font(.caption)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .padding(.horizontal)
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var adjustPanel: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                decimalSliderRow("Phơi sáng", value: $settings.exposure, range: -2...2)
+                decimalSliderRow("Tương phản", value: $settings.contrast, range: 0.5...1.5)
+                decimalSliderRow("Nhiệt độ màu", value: $settings.temperature, range: -100...100)
+                decimalSliderRow("Sắc thái (Tint)", value: $settings.tint, range: -100...100)
+                decimalSliderRow("Độ bão hòa", value: $settings.saturation, range: 0...2)
+                decimalSliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
+                decimalSliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
+                decimalSliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
+                Button("Đặt lại tất cả") {
+                    pushUndoSnapshot()
+                    settings = .default
+                    selectedPresetName = "Ảnh gốc"
+                    activeLUT = nil
+                }
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .padding(.top, 4)
+            }
+            .padding()
+        }
+    }
+
+    private var skinPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                skinHeaderSection
+                skinCoreSlidersGroup1
+                skinCoreSlidersGroup2
+                skinFreqSlidersGroup
+            }
+            .padding()
+        }
+    }
+
+    private var skinHeaderSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Màu da tự động (AI Chủ thể)")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Text(
+                        aiSubjectDetected
+                        ? "AI đã tách chủ thể — chỉ chỉnh trên vùng da, giữ nguyên 100% nền."
+                        : (currentOriginal == nil
+                            ? "Chọn ảnh chân dung để AI nhận diện chủ thể & vùng da."
+                            : "AI chưa phát hiện người trong ảnh nên không chỉnh nền.")
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(aiSubjectDetected ? .green : .secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { settings.skinAutoEnabled },
+                    set: { newVal in
+                        pushUndoSnapshot()
+                        settings.skinAutoEnabled = newVal
+                    }
+                ))
+                .labelsHidden()
+                .tint(.orange)
+            }
+
+            HStack(spacing: 0) {
+                skinModeButton("Sáng trong – hồng đào") {
+                    applySkinPreset(
+                        style: "Sáng trong – hồng đào",
+                        master: 75, smooth: 70, tone: -25, even: 50,
+                        bright: 24, sat: -5, glow: 18, shine: 20, dark: 25,
+                        contrast: 8, fine: -20, mid: 50, coarse: 25
+                    )
+                }
+                skinModeButton("Tự nhiên") {
+                    applySkinPreset(
+                        style: "Tự nhiên",
+                        master: 65, smooth: 45, tone: 0, even: 30,
+                        bright: 10, sat: 0, glow: 5, shine: 15, dark: 15,
+                        contrast: 5, fine: -10, mid: 30, coarse: 10
+                    )
+                }
+            }
+            .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 8) {
+                quickSkinPill("Mặc định") {
+                    pushUndoSnapshot()
+                    resetSkinOnly()
+                }
+                quickSkinPill("Da sứ Hàn / Trung") {
+                    applySkinPreset(
+                        style: "Da sứ Hàn / Trung",
+                        master: 85, smooth: 85, tone: -35, even: 65,
+                        bright: 38, sat: -12, glow: 25, shine: 25, dark: 35,
+                        contrast: 6, fine: -30, mid: 60, coarse: 35
+                    )
+                }
+                quickSkinPill("Hồng tự nhiên") {
+                    applySkinPreset(
+                        style: "Hồng tự nhiên",
+                        master: 70, smooth: 55, tone: -18, even: 40,
+                        bright: 15, sat: 8, glow: 12, shine: 15, dark: 20,
+                        contrast: 10, fine: -15, mid: 40, coarse: 15
+                    )
+                }
+            }
+        }
+    }
+
+    private var skinCoreSlidersGroup1: some View {
+        VStack(spacing: 10) {
+            intSliderRow("Mức độ", value: $settings.skinMasterLevel, range: 0...100)
+            intSliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...100)
+            intSliderRow("Sắc da (Hồng ↔ Vàng)", value: $settings.skinToneShift, range: -100...100)
+            intSliderRow("Đều màu", value: $settings.skinEvenness, range: 0...100)
+            intSliderRow("Độ sáng da", value: $settings.skinBrighten, range: -100...100)
+        }
+    }
+
+    private var skinCoreSlidersGroup2: some View {
+        VStack(spacing: 10) {
+            intSliderRow("Độ đậm màu da", value: $settings.skinSaturation, range: -100...100)
+            intSliderRow("Glow da", value: $settings.skinGlow, range: 0...100)
+            intSliderRow("Giảm bóng dầu", value: $settings.skinReduceShine, range: 0...100)
+            intSliderRow("Giảm quầng thâm", value: $settings.skinDarkCircles, range: 0...100)
+            intSliderRow("Tương phản da", value: $settings.skinContrast, range: -100...100)
+        }
+    }
+
+    private var skinFreqSlidersGroup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("LÀM MỊN 3 DẢI TẦN SỐ")
+                .font(.caption2.bold())
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+
+            intSliderRow("Chi tiết mịn", value: $settings.skinFineDetail, range: -100...100)
+            intSliderRow("Dải giữa (mụn, sần)", value: $settings.skinMidBand, range: -100...100)
+            intSliderRow("Dải thô (loang)", value: $settings.skinCoarseBand, range: -100...100)
+            intSliderRow("Vùng tối da", value: $settings.skinShadows, range: -100...100)
+            intSliderRow("Vùng sáng da", value: $settings.skinHighlights, range: -100...100)
+            intSliderRow("Độ mềm viền", value: $settings.skinMaskFeather, range: 0...100)
+        }
+    }
+
+    private var bodyPanel: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                decimalSliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
+                if settings.legStretch > 0.01 {
+                    decimalSliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
+                }
+                decimalSliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
+                decimalSliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
+                if settings.waistSlim > 0.01 {
+                    decimalSliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
+                }
+                decimalSliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
+                Button("Đặt lại chỉnh dáng") {
+                    pushUndoSnapshot()
+                    settings.legStretch = 0
+                    settings.legLinePosition = 0.58
+                    settings.bodySlim = 0
+                    settings.waistSlim = 0
+                    settings.waistPosition = 0.48
+                    settings.faceSlim = 0
+                }
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .padding(.top, 4)
+            }
+            .padding()
+        }
+    }
+
+    private var lutPanel: some View {
+        VStack(spacing: 14) {
+            Button {
+                showDocumentPicker = true
+            } label: {
+                Label("Nhập file LUT (.cube) hoặc Lightroom (.xmp)", systemImage: "folder.badge.plus")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.black)
+                    .font(.subheadline.bold())
+            }
+            if let lut = activeLUT {
+                HStack {
+                    Text("LUT đang dùng: \(lut.name)")
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button("Gỡ LUT") {
+                        activeLUT = nil
+                        refreshPreview()
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                }
+                decimalSliderRow("Cường độ LUT", value: $settings.lutIntensity, range: 0...1)
+            } else {
+                Text("Hỗ trợ 3D LUT .cube và preset Lightroom .xmp (tự lưu vào mục Preset).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+    }
+
+    private var cameraPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Circle()
+                        .fill(tetherManager.isConnected ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                    Text(tetherManager.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+
+                Text("Preset đang gắn sẵn: \(armedRecipeSummary)")
+                    .font(.caption.bold())
+                    .foregroundStyle(.orange)
+
+                Text(tetherManager.debugLog)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.cyan)
+
+                Toggle("Tự áp Preset/LUT khi chụp", isOn: $tetherManager.autoApplyPreset)
+                    .font(.footnote)
+                    .tint(.orange)
+
+                Toggle("Tự lưu ảnh vào Photos (tắt để tự bấm xuất)", isOn: $tetherManager.autoSaveToPhotos)
+                    .font(.footnote)
+                    .tint(.orange)
+
+                HStack(spacing: 10) {
+                    Button {
+                        tetherManager.startScanning()
+                    } label: {
+                        Label("Quét cáp USB", systemImage: "arrow.clockwise")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(.white)
+                    }
+                    Button {
+                        tetherManager.importLatestPhotoFromCamera()
+                    } label: {
+                        Label("Lấy ảnh mới nhất", systemImage: "tray.and.arrow.down")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(.black)
+                    }
+                    .disabled(!tetherManager.isConnected)
+                }
+
+                if tetherManager.receivedCount > 0 {
+                    Text("Đã nhận qua cáp: \(tetherManager.receivedCount) ảnh")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding()
+        }
+    }
+
+    private var batchPanel: some View {
+        VStack(spacing: 12) {
+            if loadedImages.count > 1 {
+                HStack {
+                    Button("Ảnh trước") {
+                        currentIndex = max(0, currentIndex - 1)
+                    }
+                    .disabled(currentIndex == 0)
+                    Spacer()
+                    Text("Đang xem ảnh \(currentIndex + 1) / \(loadedImages.count)")
+                        .font(.footnote)
+                    Spacer()
+                    Button("Ảnh sau") {
+                        currentIndex = min(loadedImages.count - 1, currentIndex + 1)
+                    }
+                    .disabled(currentIndex >= loadedImages.count - 1)
+                }
+            }
+            Button {
+                exportAllPhotos()
+            } label: {
+                Label(
+                    isExporting ? "Đang xuất hàng loạt..." : "Áp công thức & Lưu tất cả (\(loadedImages.count) ảnh)",
+                    systemImage: "square.stack.3d.up.fill"
+                )
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(.black)
+                .font(.subheadline.bold())
+            }
+            .disabled(loadedImages.isEmpty || isExporting)
+        }
+        .padding()
     }
 
     // MARK: - Undo / Redo Helpers

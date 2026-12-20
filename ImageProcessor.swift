@@ -103,13 +103,16 @@ final class ImageProcessor {
         var scaledMask: CIImage? = nil
         var hasPerson = false
 
-        if let obs = segRequest.results?.first as? VNPixelBufferObservation {
+        if let obs = segRequest.results?.first {
             let rawMask = CIImage(cvPixelBuffer: obs.pixelBuffer)
-            // Check if mask actually contains white subject pixels using CIAreaMaximum
-            let areaMax = CIFilter.areaMaximum()
-            areaMax.inputImage = rawMask
-            areaMax.extent = rawMask.extent
-            if let maxImg = areaMax.outputImage {
+            let areaMax = CIFilter(
+                name: "CIAreaMaximum",
+                parameters: [
+                    kCIInputImageKey: rawMask,
+                    kCIInputExtentKey: CIVector(cgRect: rawMask.extent)
+                ]
+            )
+            if let maxImg = areaMax?.outputImage {
                 var pixel: [UInt8] = [0, 0, 0, 0]
                 context.render(maxImg, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
                 if pixel[0] > 40 {
