@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 enum EditorTab: String, CaseIterable {
     case presets = "Preset"
     case adjust = "Chỉnh màu"
-    case skin = "Chỉnh da"
+    case skin = "Màu da"
     case body = "Chỉnh dáng"
     case lut = "LUT / XMP"
     case camera = "Máy ảnh"
@@ -57,14 +57,21 @@ struct ContentView: View {
     @State private var currentIndex: Int = 0
 
     @State private var settings = ColorSettings.default
+    @State private var undoStack: [ColorSettings] = []
+    @State private var redoStack: [ColorSettings] = []
+    @State private var sliderStartSnapshot: ColorSettings?
+
     @State private var selectedPresetName: String = "Ảnh gốc"
+    @State private var selectedSkinStyle: String = "Sáng trong – hồng đào"
     @State private var savedPresets: [SavedUserPreset] = []
     @State private var activeLUT: CubeLUTData?
     @State private var previewImage: UIImage?
+    @State private var aiSubjectDetected: Bool = false
+    @State private var aiFaceDetected: Bool = false
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
 
-    // Zoom & Pan & Swipe states
+    // Zoom & Pan states
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -211,7 +218,6 @@ struct ContentView: View {
                                 if zoomScale > 1.05 {
                                     lastPanOffset = panOffset
                                 } else if loadedImages.count > 1 {
-                                    // Swipe left/right to switch photos when at 1x zoom
                                     if value.translation.width < -50 && currentIndex < loadedImages.count - 1 {
                                         withAnimation(.easeInOut(duration: 0.2)) {
                                             currentIndex += 1
@@ -225,7 +231,7 @@ struct ContentView: View {
                             }
                     )
 
-                // Overlay badges
+                // Top & Bottom overlays (including Undo / Redo)
                 VStack {
                     HStack(spacing: 8) {
                         if tetherManager.isConnected {
@@ -255,7 +261,7 @@ struct ContentView: View {
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
-                                    .background(Color.yellow, in: Capsule())
+                                    .background(Color.orange, in: Capsule())
                                     .foregroundStyle(.black)
                             }
                         }
@@ -272,16 +278,45 @@ struct ContentView: View {
                             )
                     }
                     .padding(12)
+
                     Spacer()
-                    if loadedImages.count > 1 && zoomScale <= 1.05 {
-                        Text("Vuốt trái/phải đổi ảnh • Chụm 2 ngón để zoom")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.4), in: Capsule())
-                            .padding(.bottom, 8)
+
+                    HStack(spacing: 16) {
+                        Button {
+                            performUndo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .foregroundStyle(undoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                        }
+                        .disabled(undoStack.isEmpty)
+
+                        Button {
+                            performRedo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.forward")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 36, height: 36)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .foregroundStyle(redoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                        }
+                        .disabled(redoStack.isEmpty)
+
+                        Spacer()
+
+                        if aiSubjectDetected {
+                            Label("AI Chủ thể", systemImage: "person.fill.checkmark")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.green.opacity(0.25), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
                 }
             } else {
                 VStack(spacing: 12) {
@@ -314,11 +349,11 @@ struct ContentView: View {
                             .font(.caption.weight(selectedTab == tab ? .semibold : .regular))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
-                            .foregroundStyle(selectedTab == tab ? .yellow : .gray)
+                            .foregroundStyle(selectedTab == tab ? .orange : .gray)
                             .overlay(alignment: .bottom) {
                                 if selectedTab == tab {
                                     Rectangle()
-                                        .fill(Color.yellow)
+                                        .fill(Color.orange)
                                         .frame(height: 2)
                                 }
                             }
@@ -354,7 +389,7 @@ struct ContentView: View {
                                 .font(.caption.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
-                                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 10))
+                                .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
                                 .foregroundStyle(.black)
                         }
                         if !savedPresets.isEmpty {
@@ -378,15 +413,16 @@ struct ContentView: View {
             case .adjust:
                 ScrollView {
                     VStack(spacing: 12) {
-                        sliderRow("Phơi sáng", value: $settings.exposure, range: -2...2)
-                        sliderRow("Tương phản", value: $settings.contrast, range: 0.5...1.5)
-                        sliderRow("Nhiệt độ màu", value: $settings.temperature, range: -100...100)
-                        sliderRow("Sắc thái (Tint)", value: $settings.tint, range: -100...100)
-                        sliderRow("Độ bão hòa", value: $settings.saturation, range: 0...2)
-                        sliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
-                        sliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
-                        sliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
+                        decimalSliderRow("Phơi sáng", value: $settings.exposure, range: -2...2)
+                        decimalSliderRow("Tương phản", value: $settings.contrast, range: 0.5...1.5)
+                        decimalSliderRow("Nhiệt độ màu", value: $settings.temperature, range: -100...100)
+                        decimalSliderRow("Sắc thái (Tint)", value: $settings.tint, range: -100...100)
+                        decimalSliderRow("Độ bão hòa", value: $settings.saturation, range: 0...2)
+                        decimalSliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
+                        decimalSliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
+                        decimalSliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
                         Button("Đặt lại tất cả") {
+                            pushUndoSnapshot()
                             settings = .default
                             selectedPresetName = "Ảnh gốc"
                             activeLUT = nil
@@ -400,22 +436,103 @@ struct ContentView: View {
 
             case .skin:
                 ScrollView {
-                    VStack(spacing: 12) {
-                        sliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...1)
-                        sliderRow("Giảm mụn / khuyết điểm", value: $settings.blemishReduce, range: 0...1)
-                        sliderRow("Sáng da", value: $settings.skinBrighten, range: 0...1)
-                        sliderRow("Tông da (Trắng hồng ↔ Ấm)", value: $settings.skinWarmth, range: -1...1)
-                        sliderRow("Giữ nét mắt & tóc", value: $settings.sharpen, range: 0...1)
-                        Button("Đặt lại chỉnh da") {
-                            settings.skinSmooth = 0
-                            settings.blemishReduce = 0
-                            settings.skinBrighten = 0
-                            settings.skinWarmth = 0
-                            settings.sharpen = 0
+                    VStack(alignment: .leading, spacing: 12) {
+                        // AI Subject Skin Header
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Màu da tự động (AI Chủ thể)")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                Text(
+                                    aiSubjectDetected
+                                    ? "AI đã tách chủ thể — chỉ chỉnh trên vùng da, giữ nguyên 100% nền."
+                                    : (currentOriginal == nil
+                                        ? "Chọn ảnh chân dung để AI nhận diện chủ thể & vùng da."
+                                        : "AI chưa phát hiện người trong ảnh nên không chỉnh nền.")
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(aiSubjectDetected ? .green : .secondary)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { settings.skinAutoEnabled },
+                                set: { newVal in
+                                    pushUndoSnapshot()
+                                    settings.skinAutoEnabled = newVal
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(.orange)
                         }
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.top, 4)
+
+                        // 2 Main skin style tabs
+                        HStack(spacing: 0) {
+                            skinModeButton("Sáng trong – hồng đào") {
+                                applySkinPreset(
+                                    style: "Sáng trong – hồng đào",
+                                    master: 75, smooth: 70, tone: -25, even: 50,
+                                    bright: 24, sat: -5, glow: 18, shine: 20, dark: 25,
+                                    contrast: 8, fine: -20, mid: 50, coarse: 25
+                                )
+                            }
+                            skinModeButton("Tự nhiên") {
+                                applySkinPreset(
+                                    style: "Tự nhiên",
+                                    master: 65, smooth: 45, tone: 0, even: 30,
+                                    bright: 10, sat: 0, glow: 5, shine: 15, dark: 15,
+                                    contrast: 5, fine: -10, mid: 30, coarse: 10
+                                )
+                            }
+                        }
+                        .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 10))
+
+                        // 3 Quick skin preset pills
+                        HStack(spacing: 8) {
+                            quickSkinPill("Mặc định") {
+                                pushUndoSnapshot()
+                                resetSkinOnly()
+                            }
+                            quickSkinPill("Da sứ Hàn / Trung") {
+                                applySkinPreset(
+                                    style: "Da sứ Hàn / Trung",
+                                    master: 85, smooth: 85, tone: -35, even: 65,
+                                    bright: 38, sat: -12, glow: 25, shine: 25, dark: 35,
+                                    contrast: 6, fine: -30, mid: 60, coarse: 35
+                                )
+                            }
+                            quickSkinPill("Hồng tự nhiên") {
+                                applySkinPreset(
+                                    style: "Hồng tự nhiên",
+                                    master: 70, smooth: 55, tone: -18, even: 40,
+                                    bright: 15, sat: 8, glow: 12, shine: 15, dark: 20,
+                                    contrast: 10, fine: -15, mid: 40, coarse: 15
+                                )
+                            }
+                        }
+
+                        // Core skin sliders
+                        intSliderRow("Mức độ", value: $settings.skinMasterLevel, range: 0...100)
+                        intSliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...100)
+                        intSliderRow("Sắc da (Hồng ↔ Vàng)", value: $settings.skinToneShift, range: -100...100)
+                        intSliderRow("Đều màu", value: $settings.skinEvenness, range: 0...100)
+                        intSliderRow("Độ sáng da", value: $settings.skinBrighten, range: -100...100)
+                        intSliderRow("Độ đậm màu da", value: $settings.skinSaturation, range: -100...100)
+                        intSliderRow("Glow da", value: $settings.skinGlow, range: 0...100)
+                        intSliderRow("Giảm bóng dầu", value: $settings.skinReduceShine, range: 0...100)
+                        intSliderRow("Giảm quầng thâm", value: $settings.skinDarkCircles, range: 0...100)
+                        intSliderRow("Tương phản da", value: $settings.skinContrast, range: -100...100)
+
+                        Text("LÀM MỊN 3 DẢI TẦN SỐ")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+
+                        intSliderRow("Chi tiết mịn", value: $settings.skinFineDetail, range: -100...100)
+                        intSliderRow("Dải giữa (mụn, sần)", value: $settings.skinMidBand, range: -100...100)
+                        intSliderRow("Dải thô (loang)", value: $settings.skinCoarseBand, range: -100...100)
+                        intSliderRow("Vùng tối da", value: $settings.skinShadows, range: -100...100)
+                        intSliderRow("Vùng sáng da", value: $settings.skinHighlights, range: -100...100)
+                        intSliderRow("Độ mềm viền", value: $settings.skinMaskFeather, range: 0...100)
                     }
                     .padding()
                 }
@@ -423,17 +540,18 @@ struct ContentView: View {
             case .body:
                 ScrollView {
                     VStack(spacing: 12) {
-                        sliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
+                        decimalSliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
                         if settings.legStretch > 0.01 {
-                            sliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
+                            decimalSliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
                         }
-                        sliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
-                        sliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
+                        decimalSliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
+                        decimalSliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
                         if settings.waistSlim > 0.01 {
-                            sliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
+                            decimalSliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
                         }
-                        sliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
+                        decimalSliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
                         Button("Đặt lại chỉnh dáng") {
+                            pushUndoSnapshot()
                             settings.legStretch = 0
                             settings.legLinePosition = 0.58
                             settings.bodySlim = 0
@@ -456,7 +574,7 @@ struct ContentView: View {
                         Label("Nhập file LUT (.cube) hoặc Lightroom (.xmp)", systemImage: "folder.badge.plus")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
-                            .background(Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+                            .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
                             .foregroundStyle(.black)
                             .font(.subheadline.bold())
                     }
@@ -473,7 +591,7 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundStyle(.red)
                         }
-                        sliderRow("Cường độ LUT", value: $settings.lutIntensity, range: 0...1)
+                        decimalSliderRow("Cường độ LUT", value: $settings.lutIntensity, range: 0...1)
                     } else {
                         Text("Hỗ trợ 3D LUT .cube và preset Lightroom .xmp (tự lưu vào mục Preset).")
                             .font(.caption)
@@ -497,7 +615,7 @@ struct ContentView: View {
 
                         Text("Preset đang gắn sẵn: \(armedRecipeSummary)")
                             .font(.caption.bold())
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(.orange)
 
                         Text(tetherManager.debugLog)
                             .font(.caption2.monospaced())
@@ -505,11 +623,11 @@ struct ContentView: View {
 
                         Toggle("Tự áp Preset/LUT khi chụp", isOn: $tetherManager.autoApplyPreset)
                             .font(.footnote)
-                            .tint(.yellow)
+                            .tint(.orange)
 
                         Toggle("Tự lưu ảnh vào Photos (tắt để tự bấm xuất)", isOn: $tetherManager.autoSaveToPhotos)
                             .font(.footnote)
-                            .tint(.yellow)
+                            .tint(.orange)
 
                         HStack(spacing: 10) {
                             Button {
@@ -529,7 +647,7 @@ struct ContentView: View {
                                     .font(.caption.bold())
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
-                                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 10))
+                                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 10))
                                     .foregroundStyle(.black)
                             }
                             .disabled(!tetherManager.isConnected)
@@ -571,7 +689,7 @@ struct ContentView: View {
                         )
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
                         .foregroundStyle(.black)
                         .font(.subheadline.bold())
                     }
@@ -580,9 +698,111 @@ struct ContentView: View {
                 .padding()
             }
         }
-        .frame(height: 255)
+        .frame(height: 270)
         .background(Color(white: 0.1))
     }
+
+    // MARK: - Undo / Redo Helpers
+
+    private func pushUndoSnapshot(_ snapshot: ColorSettings? = nil) {
+        let stateToSave = snapshot ?? settings
+        if undoStack.last != stateToSave {
+            undoStack.append(stateToSave)
+            if undoStack.count > 40 {
+                undoStack.removeFirst()
+            }
+            redoStack.removeAll()
+        }
+    }
+
+    private func performUndo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(settings)
+        settings = previous
+    }
+
+    private func performRedo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(settings)
+        settings = next
+    }
+
+    // MARK: - Skin Preset Helpers
+
+    private func skinModeButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.bold())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(
+                    selectedSkinStyle == title ? Color.orange : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+                .foregroundStyle(selectedSkinStyle == title ? .black : .white)
+        }
+    }
+
+    private func quickSkinPill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(selectedSkinStyle == title ? Color.orange : Color.gray.opacity(0.35), lineWidth: 1)
+                )
+                .foregroundStyle(.white)
+        }
+    }
+
+    private func applySkinPreset(
+        style: String,
+        master: Double, smooth: Double, tone: Double, even: Double,
+        bright: Double, sat: Double, glow: Double, shine: Double, dark: Double,
+        contrast: Double, fine: Double, mid: Double, coarse: Double
+    ) {
+        pushUndoSnapshot()
+        selectedSkinStyle = style
+        settings.skinAutoEnabled = true
+        settings.skinMasterLevel = master
+        settings.skinSmooth = smooth
+        settings.skinToneShift = tone
+        settings.skinEvenness = even
+        settings.skinBrighten = bright
+        settings.skinSaturation = sat
+        settings.skinGlow = glow
+        settings.skinReduceShine = shine
+        settings.skinDarkCircles = dark
+        settings.skinContrast = contrast
+        settings.skinFineDetail = fine
+        settings.skinMidBand = mid
+        settings.skinCoarseBand = coarse
+    }
+
+    private func resetSkinOnly() {
+        selectedSkinStyle = "Mặc định"
+        settings.skinMasterLevel = 70
+        settings.skinSmooth = 0
+        settings.skinToneShift = 0
+        settings.skinEvenness = 0
+        settings.skinBrighten = 0
+        settings.skinSaturation = 0
+        settings.skinGlow = 0
+        settings.skinReduceShine = 0
+        settings.skinDarkCircles = 0
+        settings.skinContrast = 0
+        settings.skinFineDetail = 0
+        settings.skinMidBand = 0
+        settings.skinCoarseBand = 0
+        settings.skinShadows = 0
+        settings.skinHighlights = 0
+        settings.skinMaskFeather = 50
+    }
+
+    // MARK: - UI Controls
 
     private func resetZoom() {
         zoomScale = 1.0
@@ -593,6 +813,7 @@ struct ContentView: View {
 
     private func presetPill(name: String, targetSettings: ColorSettings) -> some View {
         Button {
+            pushUndoSnapshot()
             settings = targetSettings
             selectedPresetName = name
         } label: {
@@ -601,14 +822,14 @@ struct ContentView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .background(
-                    selectedPresetName == name ? Color.yellow : Color(white: 0.18),
+                    selectedPresetName == name ? Color.orange : Color(white: 0.18),
                     in: RoundedRectangle(cornerRadius: 12)
                 )
                 .foregroundStyle(selectedPresetName == name ? .black : .white)
         }
     }
 
-    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+    private func decimalSliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.caption)
@@ -617,10 +838,46 @@ struct ContentView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range)
-                .tint(.yellow)
+            Slider(value: value, in: range, onEditingChanged: handleSliderEditing)
+                .tint(.orange)
         }
     }
+
+    private func intSliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.caption)
+                .frame(width: 115, alignment: .leading)
+                .lineLimit(1)
+            Slider(value: value, in: range, step: 1, onEditingChanged: handleSliderEditing)
+                .tint(.orange)
+            Text(formatSignedInt(value.wrappedValue, isSigned: range.lowerBound < 0))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 38, alignment: .trailing)
+        }
+    }
+
+    private func formatSignedInt(_ val: Double, isSigned: Bool) -> String {
+        let i = Int(val.rounded())
+        if isSigned && i > 0 { return "+\(i)" }
+        return "\(i)"
+    }
+
+    private func handleSliderEditing(_ isEditing: Bool) {
+        if isEditing {
+            if sliderStartSnapshot == nil {
+                sliderStartSnapshot = settings
+            }
+        } else {
+            if let start = sliderStartSnapshot, start != settings {
+                pushUndoSnapshot(start)
+            }
+            sliderStartSnapshot = nil
+        }
+    }
+
+    // MARK: - Image Processing & Export
 
     private func handleCapturedPhoto(_ image: UIImage, fileName: String) {
         loadedImages.append(image)
@@ -631,9 +888,11 @@ struct ContentView: View {
         let shouldAutoSave = tetherManager.autoSaveToPhotos
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let rendered = ImageProcessor.shared.render(image: image, settings: appliedSettings, lut: appliedLUT)
+            let (rendered, subject) = ImageProcessor.shared.render(image: image, settings: appliedSettings, lut: appliedLUT)
             DispatchQueue.main.async {
                 self.previewImage = rendered
+                self.aiSubjectDetected = subject.hasPerson
+                self.aiFaceDetected = subject.hasFace
             }
             if shouldAutoSave {
                 self.saveSingleRenderedToPhotos(rendered)
@@ -673,14 +932,18 @@ struct ContentView: View {
     private func refreshPreview() {
         guard let original = currentOriginal else {
             previewImage = nil
+            aiSubjectDetected = false
+            aiFaceDetected = false
             return
         }
         let currentSettings = settings
         let currentLUT = activeLUT
         DispatchQueue.global(qos: .userInitiated).async {
-            let rendered = ImageProcessor.shared.render(image: original, settings: currentSettings, lut: currentLUT)
+            let (rendered, subject) = ImageProcessor.shared.render(image: original, settings: currentSettings, lut: currentLUT)
             DispatchQueue.main.async {
                 self.previewImage = rendered
+                self.aiSubjectDetected = subject.hasPerson
+                self.aiFaceDetected = subject.hasFace
             }
         }
     }
@@ -695,6 +958,7 @@ struct ContentView: View {
                 statusMessage = "Đã nạp LUT: \(baseName)"
             } else if ext == "xmp" {
                 let parsed = try PresetParser.parseXMP(from: url)
+                pushUndoSnapshot()
                 settings = parsed
                 selectedPresetName = baseName
                 if !savedPresets.contains(where: { $0.name == baseName }) {
@@ -752,7 +1016,7 @@ struct ContentView: View {
             DispatchQueue.global(qos: .userInitiated).async {
                 var savedCount = 0
                 for img in images {
-                    let rendered = ImageProcessor.shared.render(image: img, settings: currentSettings, lut: currentLUT)
+                    let (rendered, _) = ImageProcessor.shared.render(image: img, settings: currentSettings, lut: currentLUT)
                     if let jpegData = rendered.jpegData(compressionQuality: 0.95) {
                         let semaphore = DispatchSemaphore(value: 0)
                         PHPhotoLibrary.shared().performChanges({

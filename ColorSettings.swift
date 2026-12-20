@@ -12,22 +12,55 @@ struct ColorSettings: Equatable, Codable {
     var shadows: Double = 0.0         // -1.0 ... 1.0
     var lutIntensity: Double = 1.0    // 0.0 ... 1.0
 
-    // Chỉnh da
-    var skinSmooth: Double = 0.0      // 0.0 ... 1.0
-    var skinBrighten: Double = 0.0    // 0.0 ... 1.0
-    var skinWarmth: Double = 0.0      // -1.0 ... 1.0 (hồng/ấm)
-    var blemishReduce: Double = 0.0   // 0.0 ... 1.0
-    var sharpen: Double = 0.0         // 0.0 ... 1.0
+    // AI Màu da (dải số theo AutoColor: 0...100 hoặc -100...100)
+    var skinAutoEnabled: Bool = true
+    var skinMasterLevel: Double = 70.0       // 0 ... 100 (Mức độ tổng)
+    var skinSmooth: Double = 0.0             // 0 ... 100 (Làm mịn da)
+    var skinToneShift: Double = 0.0          // -100 ... 100 (Sắc da: hồng <-> vàng ấm)
+    var skinEvenness: Double = 0.0           // 0 ... 100 (Đều màu)
+    var skinBrighten: Double = 0.0           // -100 ... 100 (Độ sáng da)
+    var skinSaturation: Double = 0.0         // -100 ... 100 (Độ đậm màu da)
+    var skinGlow: Double = 0.0               // 0 ... 100 (Glow da)
+    var skinReduceShine: Double = 0.0        // 0 ... 100 (Giảm bóng dầu)
+    var skinDarkCircles: Double = 0.0        // 0 ... 100 (Giảm quầng thâm)
+    var skinContrast: Double = 0.0           // -100 ... 100 (Tương phản da)
+
+    // Làm mịn 3 dải tần số (Frequency Separation)
+    var skinFineDetail: Double = 0.0         // -100 ... 100 (Chi tiết mịn)
+    var skinMidBand: Double = 0.0            // -100 ... 100 (Dải giữa: mụn, sần)
+    var skinCoarseBand: Double = 0.0         // -100 ... 100 (Dải thô: loang màu)
+    var skinShadows: Double = 0.0            // -100 ... 100 (Vùng tối da)
+    var skinHighlights: Double = 0.0         // -100 ... 100 (Vùng sáng da)
+    var skinMaskFeather: Double = 50.0       // 0 ... 100 (Độ mềm viền mặt nạ AI)
 
     // Chỉnh dáng
-    var legStretch: Double = 0.0      // 0.0 ... 1.0
-    var legLinePosition: Double = 0.58 // 0.40 ... 0.78 (vị trí đường kéo chân từ trên xuống)
-    var bodySlim: Double = 0.0        // 0.0 ... 1.0
-    var waistSlim: Double = 0.0       // 0.0 ... 1.0
-    var waistPosition: Double = 0.48  // 0.30 ... 0.70 (vị trí eo từ trên xuống)
-    var faceSlim: Double = 0.0        // 0.0 ... 1.0
+    var legStretch: Double = 0.0             // 0.0 ... 1.0
+    var legLinePosition: Double = 0.58       // 0.40 ... 0.78
+    var bodySlim: Double = 0.0               // 0.0 ... 1.0
+    var waistSlim: Double = 0.0              // 0.0 ... 1.0
+    var waistPosition: Double = 0.48         // 0.30 ... 0.70
+    var faceSlim: Double = 0.0               // 0.0 ... 1.0
 
     static let `default` = ColorSettings()
+
+    var hasAnySkinAdjustment: Bool {
+        skinAutoEnabled && skinMasterLevel > 0.5 && (
+            skinSmooth > 0.5 ||
+            abs(skinToneShift) > 0.5 ||
+            skinEvenness > 0.5 ||
+            abs(skinBrighten) > 0.5 ||
+            abs(skinSaturation) > 0.5 ||
+            skinGlow > 0.5 ||
+            skinReduceShine > 0.5 ||
+            skinDarkCircles > 0.5 ||
+            abs(skinContrast) > 0.5 ||
+            abs(skinFineDetail) > 0.5 ||
+            abs(skinMidBand) > 0.5 ||
+            abs(skinCoarseBand) > 0.5 ||
+            abs(skinShadows) > 0.5 ||
+            abs(skinHighlights) > 0.5
+        )
+    }
 
     init(
         exposure: Double = 0.0,
@@ -39,11 +72,23 @@ struct ColorSettings: Equatable, Codable {
         highlights: Double = 1.0,
         shadows: Double = 0.0,
         lutIntensity: Double = 1.0,
+        skinAutoEnabled: Bool = true,
+        skinMasterLevel: Double = 70.0,
         skinSmooth: Double = 0.0,
+        skinToneShift: Double = 0.0,
+        skinEvenness: Double = 0.0,
         skinBrighten: Double = 0.0,
-        skinWarmth: Double = 0.0,
-        blemishReduce: Double = 0.0,
-        sharpen: Double = 0.0,
+        skinSaturation: Double = 0.0,
+        skinGlow: Double = 0.0,
+        skinReduceShine: Double = 0.0,
+        skinDarkCircles: Double = 0.0,
+        skinContrast: Double = 0.0,
+        skinFineDetail: Double = 0.0,
+        skinMidBand: Double = 0.0,
+        skinCoarseBand: Double = 0.0,
+        skinShadows: Double = 0.0,
+        skinHighlights: Double = 0.0,
+        skinMaskFeather: Double = 50.0,
         legStretch: Double = 0.0,
         legLinePosition: Double = 0.58,
         bodySlim: Double = 0.0,
@@ -60,11 +105,23 @@ struct ColorSettings: Equatable, Codable {
         self.highlights = highlights
         self.shadows = shadows
         self.lutIntensity = lutIntensity
+        self.skinAutoEnabled = skinAutoEnabled
+        self.skinMasterLevel = skinMasterLevel
         self.skinSmooth = skinSmooth
+        self.skinToneShift = skinToneShift
+        self.skinEvenness = skinEvenness
         self.skinBrighten = skinBrighten
-        self.skinWarmth = skinWarmth
-        self.blemishReduce = blemishReduce
-        self.sharpen = sharpen
+        self.skinSaturation = skinSaturation
+        self.skinGlow = skinGlow
+        self.skinReduceShine = skinReduceShine
+        self.skinDarkCircles = skinDarkCircles
+        self.skinContrast = skinContrast
+        self.skinFineDetail = skinFineDetail
+        self.skinMidBand = skinMidBand
+        self.skinCoarseBand = skinCoarseBand
+        self.skinShadows = skinShadows
+        self.skinHighlights = skinHighlights
+        self.skinMaskFeather = skinMaskFeather
         self.legStretch = legStretch
         self.legLinePosition = legLinePosition
         self.bodySlim = bodySlim
@@ -84,11 +141,25 @@ struct ColorSettings: Equatable, Codable {
         highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 1.0
         shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0.0
         lutIntensity = try c.decodeIfPresent(Double.self, forKey: .lutIntensity) ?? 1.0
+
+        skinAutoEnabled = try c.decodeIfPresent(Bool.self, forKey: .skinAutoEnabled) ?? true
+        skinMasterLevel = try c.decodeIfPresent(Double.self, forKey: .skinMasterLevel) ?? 70.0
         skinSmooth = try c.decodeIfPresent(Double.self, forKey: .skinSmooth) ?? 0.0
+        skinToneShift = try c.decodeIfPresent(Double.self, forKey: .skinToneShift) ?? 0.0
+        skinEvenness = try c.decodeIfPresent(Double.self, forKey: .skinEvenness) ?? 0.0
         skinBrighten = try c.decodeIfPresent(Double.self, forKey: .skinBrighten) ?? 0.0
-        skinWarmth = try c.decodeIfPresent(Double.self, forKey: .skinWarmth) ?? 0.0
-        blemishReduce = try c.decodeIfPresent(Double.self, forKey: .blemishReduce) ?? 0.0
-        sharpen = try c.decodeIfPresent(Double.self, forKey: .sharpen) ?? 0.0
+        skinSaturation = try c.decodeIfPresent(Double.self, forKey: .skinSaturation) ?? 0.0
+        skinGlow = try c.decodeIfPresent(Double.self, forKey: .skinGlow) ?? 0.0
+        skinReduceShine = try c.decodeIfPresent(Double.self, forKey: .skinReduceShine) ?? 0.0
+        skinDarkCircles = try c.decodeIfPresent(Double.self, forKey: .skinDarkCircles) ?? 0.0
+        skinContrast = try c.decodeIfPresent(Double.self, forKey: .skinContrast) ?? 0.0
+        skinFineDetail = try c.decodeIfPresent(Double.self, forKey: .skinFineDetail) ?? 0.0
+        skinMidBand = try c.decodeIfPresent(Double.self, forKey: .skinMidBand) ?? 0.0
+        skinCoarseBand = try c.decodeIfPresent(Double.self, forKey: .skinCoarseBand) ?? 0.0
+        skinShadows = try c.decodeIfPresent(Double.self, forKey: .skinShadows) ?? 0.0
+        skinHighlights = try c.decodeIfPresent(Double.self, forKey: .skinHighlights) ?? 0.0
+        skinMaskFeather = try c.decodeIfPresent(Double.self, forKey: .skinMaskFeather) ?? 50.0
+
         legStretch = try c.decodeIfPresent(Double.self, forKey: .legStretch) ?? 0.0
         legLinePosition = try c.decodeIfPresent(Double.self, forKey: .legLinePosition) ?? 0.58
         bodySlim = try c.decodeIfPresent(Double.self, forKey: .bodySlim) ?? 0.0
@@ -107,19 +178,19 @@ struct ColorPreset: Identifiable {
         ColorPreset(name: "Ảnh gốc", settings: .default),
         ColorPreset(
             name: "Trong trẻo",
-            settings: ColorSettings(exposure: 0.25, contrast: 1.05, saturation: 1.08, vibrance: 0.2, temperature: -8, tint: 4, highlights: 0.92, shadows: 0.2, skinSmooth: 0.25, skinBrighten: 0.12)
+            settings: ColorSettings(exposure: 0.25, contrast: 1.05, saturation: 1.08, vibrance: 0.2, temperature: -8, tint: 4, highlights: 0.92, shadows: 0.2, skinMasterLevel: 70, skinSmooth: 55, skinBrighten: 18, skinEvenness: 35, skinMidBand: 30)
         ),
         ColorPreset(
             name: "Chân dung ấm",
-            settings: ColorSettings(exposure: 0.15, contrast: 1.08, saturation: 1.05, vibrance: 0.15, temperature: 18, tint: 6, highlights: 0.88, shadows: 0.15, skinSmooth: 0.3, skinWarmth: 0.15)
+            settings: ColorSettings(exposure: 0.15, contrast: 1.08, saturation: 1.05, vibrance: 0.15, temperature: 18, tint: 6, highlights: 0.88, shadows: 0.15, skinMasterLevel: 70, skinSmooth: 60, skinToneShift: 15, skinEvenness: 40, skinMidBand: 35)
         ),
         ColorPreset(
             name: "Film nhẹ",
-            settings: ColorSettings(exposure: 0.05, contrast: 1.12, saturation: 0.92, vibrance: 0.1, temperature: 12, tint: -5, highlights: 0.85, shadows: 0.25, skinSmooth: 0.15)
+            settings: ColorSettings(exposure: 0.05, contrast: 1.12, saturation: 0.92, vibrance: 0.1, temperature: 12, tint: -5, highlights: 0.85, shadows: 0.25, skinMasterLevel: 50, skinSmooth: 35)
         ),
         ColorPreset(
             name: "Hàn Quốc",
-            settings: ColorSettings(exposure: 0.35, contrast: 0.96, saturation: 0.94, vibrance: 0.15, temperature: -12, tint: 8, highlights: 0.95, shadows: 0.3, skinSmooth: 0.35, skinBrighten: 0.2, skinWarmth: -0.1)
+            settings: ColorSettings(exposure: 0.35, contrast: 0.96, saturation: 0.94, vibrance: 0.15, temperature: -12, tint: 8, highlights: 0.95, shadows: 0.3, skinMasterLevel: 80, skinSmooth: 75, skinToneShift: -22, skinBrighten: 32, skinEvenness: 50, skinGlow: 20, skinMidBand: 45)
         )
     ]
 }
