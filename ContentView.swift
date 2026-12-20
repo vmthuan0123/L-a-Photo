@@ -7,15 +7,19 @@ enum EditorTab: String, CaseIterable {
     case presets = "Preset"
     case adjust = "Chỉnh màu"
     case lut = "LUT / XMP"
+    case camera = "Máy ảnh"
     case batch = "Hàng loạt"
 }
 
 struct ContentView: View {
+    @StateObject private var tetherManager = CameraTetherManager()
+
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var loadedImages: [UIImage] = []
     @State private var currentIndex: Int = 0
 
     @State private var settings = ColorSettings.default
+    @State private var selectedPresetName: String = "Ảnh gốc"
     @State private var activeLUT: CubeLUTData?
     @State private var previewImage: UIImage?
     @State private var isShowingOriginal = false
@@ -28,6 +32,13 @@ struct ContentView: View {
     private var currentOriginal: UIImage? {
         guard loadedImages.indices.contains(currentIndex) else { return nil }
         return loadedImages[currentIndex]
+    }
+
+    private var armedRecipeSummary: String {
+        if let lut = activeLUT {
+            return "\(selectedPresetName) + LUT \(lut.name)"
+        }
+        return selectedPresetName
     }
 
     var body: some View {
@@ -51,13 +62,27 @@ struct ContentView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        exportCurrentPhoto()
-                    } label: {
-                        Label("Lưu", systemImage: "square.and.arrow.down")
+                    HStack(spacing: 14) {
+                        Button {
+                            selectedTab = .camera
+                        } label: {
+                            Image(systemName: tetherManager.isConnected ? "cable.connector.horizontal" : "camera.badge.ellipsis")
+                                .foregroundStyle(tetherManager.isConnected ? .green : .yellow)
+                        }
+                        Button {
+                            exportCurrentPhoto()
+                        } label: {
+                            Label("Lưu", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(currentOriginal == nil || isExporting)
                     }
-                    .disabled(currentOriginal == nil || isExporting)
                 }
+            }
+            .onAppear {
+                tetherManager.onNewPhotoCaptured = { image, fileName in
+                    handleCapturedPhoto(image, fileName: fileName)
+                }
+                tetherManager.startScanning()
             }
             .onChange(of: pickerItems) { newItems in
                 loadSelectedPhotos(newItems)
@@ -101,7 +126,18 @@ struct ContentView: View {
                     )
                 VStack {
                     HStack {
-                        if loadedImages.count > 1 {
+                        if tetherManager.isConnected {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 8, height: 8)
+                                Text(tetherManager.connectedCameraName ?? "USB")
+                                    .font(.caption2.bold())
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        } else if loadedImages.count > 1 {
                             Text("Ảnh \(currentIndex + 1)/\(loadedImages.count)")
                                 .font(.caption.bold())
                                 .padding(.horizontal, 10)
@@ -120,12 +156,18 @@ struct ContentView: View {
                 }
             } else {
                 VStack(spacing: 12) {
-                    Image(systemName: "camera.filters")
+                    Image(systemName: tetherManager.isConnected ? "cable.connector" : "camera.filters")
                         .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
-                    Text("Chọn 1 hoặc nhiều ảnh để bắt đầu chỉnh màu")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tetherManager.isConnected ? .green : .secondary)
+                    Text(
+                        tetherManager.isConnected
+                        ? "Đã nối \(tetherManager.connectedCameraName ?? "máy ảnh"). Bấm chụp để nhận ảnh ngay!"
+                        : "Chọn ảnh hoặc cắm cáp Fujifilm X-T2 để chụp & áp màu trực tiếp"
+                    )
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 24)
                 }
             }
         }
@@ -139,7 +181,7 @@ struct ContentView: View {
                     selectedTab = tab
                 } label: {
                     Text(tab.rawValue)
-                        .font(.footnote.weight(selectedTab == tab ? .semibold : .regular))
+                        .font(.caption.weight(selectedTab == tab ? .semibold : .regular))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .foregroundStyle(selectedTab == tab ? .yellow : .gray)
@@ -158,13 +200,17 @@ struct ContentView: View {
                         ForEach(ColorPreset.builtIn) { preset in
                             Button {
                                 settings = preset.settings
+                                selectedPresetName = preset.name
                             } label: {
                                 Text(preset.name)
                                     .font(.subheadline.weight(.medium))
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 12)
-                                    .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 12))
-                                    .foregroundStyle(.white)
+                                    .background(
+                                        selectedPresetName == preset.name ? Color.yellow : Color(white: 0.18),
+                                        in: RoundedRectangle(cornerRadius: 12)
+                                    )
+                                    .foregroundStyle(selectedPresetName == preset.name ? .black : .white)
                             }
                         }
                     }
@@ -184,6 +230,7 @@ struct ContentView: View {
                         sliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...1)
                         Button("Đặt lại mặc định") {
                             settings = .default
+                            selectedPresetName = "Ảnh gốc"
                             activeLUT = nil
                         }
                         .font(.footnote)
@@ -225,6 +272,63 @@ struct ContentView: View {
                     }
                 }
                 .padding()
+            case .camera:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Circle()
+                                .fill(tetherManager.isConnected ? Color.green : Color.orange)
+                                .frame(width: 10, height: 10)
+                            Text(tetherManager.statusText)
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                            Spacer()
+                        }
+
+                        Text("Preset đang gắn sẵn: \(armedRecipeSummary)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.yellow)
+
+                        Toggle("Tự áp Preset/LUT khi chụp", isOn: $tetherManager.autoApplyPreset)
+                            .font(.footnote)
+                            .tint(.yellow)
+
+                        Toggle("Tự lưu ảnh đã chỉnh vào Photos", isOn: $tetherManager.autoSaveToPhotos)
+                            .font(.footnote)
+                            .tint(.yellow)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                tetherManager.startScanning()
+                            } label: {
+                                Label("Quét cáp USB", systemImage: "arrow.clockwise")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 10))
+                                    .foregroundStyle(.white)
+                            }
+                            Button {
+                                tetherManager.importLatestPhotoFromCamera()
+                            } label: {
+                                Label("Lấy ảnh mới nhất", systemImage: "tray.and.arrow.down")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 10))
+                                    .foregroundStyle(.black)
+                            }
+                            .disabled(!tetherManager.isConnected)
+                        }
+
+                        if tetherManager.receivedCount > 0 {
+                            Text("Đã nhận qua cáp: \(tetherManager.receivedCount) ảnh")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding()
+                }
             case .batch:
                 VStack(spacing: 12) {
                     if loadedImages.count > 1 {
@@ -261,7 +365,7 @@ struct ContentView: View {
                 .padding()
             }
         }
-        .frame(height: 230)
+        .frame(height: 240)
         .background(Color(white: 0.1))
     }
 
@@ -276,6 +380,36 @@ struct ContentView: View {
             }
             Slider(value: value, in: range)
                 .tint(.yellow)
+        }
+    }
+
+    private func handleCapturedPhoto(_ image: UIImage, fileName: String) {
+        loadedImages.append(image)
+        currentIndex = loadedImages.count - 1
+
+        let appliedSettings = tetherManager.autoApplyPreset ? settings : .default
+        let appliedLUT = tetherManager.autoApplyPreset ? activeLUT : nil
+        let shouldAutoSave = tetherManager.autoSaveToPhotos
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rendered = ImageProcessor.shared.render(image: image, settings: appliedSettings, lut: appliedLUT)
+            DispatchQueue.main.async {
+                self.previewImage = rendered
+            }
+            if shouldAutoSave {
+                self.saveSingleRenderedToPhotos(rendered)
+            }
+        }
+    }
+
+    private func saveSingleRenderedToPhotos(_ rendered: UIImage) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else { return }
+            guard let jpegData = rendered.jpegData(compressionQuality: 0.95) else { return }
+            PHPhotoLibrary.shared().performChanges({
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: jpegData, options: nil)
+            })
         }
     }
 
@@ -323,6 +457,7 @@ struct ContentView: View {
                     statusMessage = "Đã nạp LUT: \(activeLUT?.name ?? "")"
                 } else if ext == "xmp" {
                     settings = try PresetParser.parseXMP(from: url)
+                    selectedPresetName = url.deletingPathExtension().lastPathComponent
                     statusMessage = "Đã áp dụng preset Lightroom (.xmp)."
                 } else {
                     statusMessage = "Vui lòng chọn file có đuôi .cube hoặc .xmp."
