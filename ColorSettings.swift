@@ -186,7 +186,7 @@ struct ColorPreset: Identifiable {
         ColorPreset(name: "Ảnh gốc", settings: .default),
         ColorPreset(
             name: "Trong trẻo",
-            settings: ColorSettings(exposure: 0.25, contrast: 1.05, saturation: 1.08, vibrance: 0.2, temperature: -8, tint: 4, highlights: 0.92, shadows: 0.2, skinMasterLevel: 70, skinSmooth: 55, skinBrighten: 18, skinEvenness: 35, skinMidBand: 30)
+            settings: ColorSettings(exposure: 0.25, contrast: 1.05, saturation: 1.08, vibrance: 0.2, temperature: -8, tint: 4, highlights: 0.92, shadows: 0.2, skinMasterLevel: 70, skinSmooth: 55, skinEvenness: 35, skinBrighten: 18, skinMidBand: 30)
         ),
         ColorPreset(
             name: "Chân dung ấm",
@@ -198,7 +198,7 @@ struct ColorPreset: Identifiable {
         ),
         ColorPreset(
             name: "Hàn Quốc",
-            settings: ColorSettings(exposure: 0.35, contrast: 0.96, saturation: 0.94, vibrance: 0.15, temperature: -12, tint: 8, highlights: 0.95, shadows: 0.3, skinMasterLevel: 80, skinSmooth: 75, skinToneShift: -22, skinBrighten: 32, skinEvenness: 50, skinGlow: 20, skinMidBand: 45)
+            settings: ColorSettings(exposure: 0.35, contrast: 0.96, saturation: 0.94, vibrance: 0.15, temperature: -12, tint: 8, highlights: 0.95, shadows: 0.3, skinMasterLevel: 80, skinSmooth: 75, skinToneShift: -22, skinEvenness: 50, skinBrighten: 32, skinGlow: 20, skinMidBand: 45)
         )
     ]
 }
