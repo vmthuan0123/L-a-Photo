@@ -274,7 +274,7 @@ struct ContentView: View {
                 .padding()
             case .camera:
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 9) {
                         HStack {
                             Circle()
                                 .fill(tetherManager.isConnected ? Color.green : Color.orange)
@@ -288,6 +288,10 @@ struct ContentView: View {
                         Text("Preset đang gắn sẵn: \(armedRecipeSummary)")
                             .font(.caption.bold())
                             .foregroundStyle(.yellow)
+
+                        Text(tetherManager.debugLog)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.cyan)
 
                         Toggle("Tự áp Preset/LUT khi chụp", isOn: $tetherManager.autoApplyPreset)
                             .font(.footnote)
@@ -365,7 +369,7 @@ struct ContentView: View {
                 .padding()
             }
         }
-        .frame(height: 240)
+        .frame(height: 255)
         .background(Color(white: 0.1))
     }
 
