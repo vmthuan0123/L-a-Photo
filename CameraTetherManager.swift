@@ -22,7 +22,7 @@ final class CameraTetherManager: NSObject, ObservableObject {
     private var knownFileNames: Set<String> = []
     private var knownPTPHandles: Set<UInt32> = []
     private var ptpInitialized: Bool = false
-    private var ptpCommandMode: Int = 0 // 0 = raw opcode+params, 1 = 12-byte PTP container
+    private var ptpCommandMode: Int = 2 // 0 = op+params, 1 = op+tx+params, 2 = 12-byte PTP-USB container
     private var ptpTxID: UInt32 = 1
     private var isPollingBusy: Bool = false
     private var pollTimer: Timer?
@@ -79,12 +79,12 @@ final class CameraTetherManager: NSObject, ObservableObject {
         }
 
         DispatchQueue.main.async {
-            self.debugLog = "Đang kiểm tra bộ đệm PTP của X-T2..."
+            self.debugLog = "Đang tải ảnh mới nhất từ X-T2..."
         }
         pollPTPObjects(forceLatest: true)
     }
 
-    // MARK: - Polling for Fujifilm USB Tether Mode
+    // MARK: - Polling for Fujifilm X-T2 USB PTP
 
     private func startPolling() {
         DispatchQueue.main.async {
@@ -120,7 +120,8 @@ final class CameraTetherManager: NSObject, ObservableObject {
 
     private func makePTPCommand(opcode: UInt16, params: [UInt32], mode: Int) -> Data {
         var data = Data()
-        if mode == 1 {
+        switch mode {
+        case 2:
             // Full 12-byte PTP-USB Command Container
             var len = UInt32(12 + params.count * 4).littleEndian
             var type = UInt16(0x0001).littleEndian
@@ -131,8 +132,15 @@ final class CameraTetherManager: NSObject, ObservableObject {
             data.append(Data(bytes: &type, count: 2))
             data.append(Data(bytes: &op, count: 2))
             data.append(Data(bytes: &tx, count: 4))
-        } else {
-            // Apple ImageCaptureCore compact PTP command (opcode + params)
+        case 1:
+            // Opcode + TransactionID + Params
+            var op = opcode.littleEndian
+            ptpTxID &+= 1
+            var tx = ptpTxID.littleEndian
+            data.append(Data(bytes: &op, count: 2))
+            data.append(Data(bytes: &tx, count: 4))
+        default:
+            // Compact Opcode + Params
             var op = opcode.littleEndian
             data.append(Data(bytes: &op, count: 2))
         }
@@ -144,8 +152,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
     }
 
     private func parsePTPResponseCode(_ response: Data) -> UInt16 {
-        // Apple ImageCaptureCore returns full 12-byte PTP-USB Response Container:
-        // [0..3] length (e.g. 0x0000000C), [4..5] type (0x0003), [6..7] responseCode (0x2001 = OK)
         if response.count >= 8 {
             let containerType = response.withUnsafeBytes { raw in
                 UInt16(littleEndian: raw.load(fromByteOffset: 4, as: UInt16.self))
@@ -197,37 +203,45 @@ final class CameraTetherManager: NSObject, ObservableObject {
     private func pollPTPObjects(forceLatest: Bool) {
         guard let camera = activeCamera, !isPollingBusy else { return }
         isPollingBusy = true
+        // Query JPEG format (0x3801) first; fallback to all formats (0x0) if empty
+        queryObjectHandles(camera: camera, formatCode: 0x3801, forceLatest: forceLatest)
+    }
 
-        // PTP 0x1007 GetObjectHandles(StorageID: 0xFFFFFFFF, Format: 0x0, Parent: 0x0)
-        let cmd = makePTPCommand(opcode: 0x1007, params: [0xFFFFFFFF, 0x0, 0x0], mode: ptpCommandMode)
+    private func queryObjectHandles(camera: ICCameraDevice, formatCode: UInt32, forceLatest: Bool) {
+        let cmd = makePTPCommand(opcode: 0x1007, params: [0xFFFFFFFF, formatCode, 0x0], mode: ptpCommandMode)
         camera.requestSendPTPCommand(cmd, outData: nil) { [weak self] inData, response, error in
             guard let self = self else { return }
             let respCode = self.parsePTPResponseCode(response)
 
             if error != nil || respCode != 0x2001 {
-                if !self.ptpInitialized && self.ptpCommandMode == 0 {
-                    self.ptpCommandMode = 1
-                    self.isPollingBusy = false
-                    self.pollPTPObjects(forceLatest: forceLatest)
+                if !self.ptpInitialized && self.ptpCommandMode > 0 {
+                    self.ptpCommandMode -= 1
+                    self.queryObjectHandles(camera: camera, formatCode: formatCode, forceLatest: forceLatest)
                     return
                 }
                 self.isPollingBusy = false
-                let respHex = response.prefix(8).map { String(format: "%02X", $0) }.joined(separator: " ")
                 DispatchQueue.main.async {
-                    let errStr = error?.localizedDescription ?? String(format: "0x%04X [%@]", respCode, respHex)
-                    self.debugLog = "PTP 0x1007: \(errStr)"
+                    let errStr = error?.localizedDescription ?? String(format: "0x%04X", respCode)
+                    self.debugLog = "PTP 0x1007 (m\(self.ptpCommandMode)): \(errStr)"
                 }
                 return
             }
 
             let handles = self.parseUInt32Array(inData)
+            if handles.isEmpty && formatCode == 0x3801 {
+                // Retry with all formats (e.g. RAW-only .RAF)
+                self.queryObjectHandles(camera: camera, formatCode: 0x0, forceLatest: forceLatest)
+                return
+            }
+
             if !self.ptpInitialized {
                 self.ptpInitialized = true
                 if !forceLatest {
                     self.knownPTPHandles = Set(handles)
                     self.isPollingBusy = false
                     DispatchQueue.main.async {
-                        self.debugLog = "PTP OK (m\(self.ptpCommandMode)) • Đang chờ chụp (\(handles.count) mục)"
+                        let tag = formatCode == 0x3801 ? "JPG" : "ALL"
+                        self.debugLog = "PTP OK (m\(self.ptpCommandMode)/\(tag)) • Chờ chụp (\(handles.count) mục)"
                     }
                     return
                 }
@@ -242,11 +256,9 @@ final class CameraTetherManager: NSObject, ObservableObject {
 
             guard let targetHandle = newHandles.last else {
                 self.isPollingBusy = false
-                DispatchQueue.main.async {
-                    if forceLatest {
-                        self.debugLog = "PTP OK • Bộ đệm X-T2 chưa có ảnh mới (\(handles.count) mục)"
-                    } else {
-                        self.debugLog = "PTP OK (m\(self.ptpCommandMode)) • Chờ chụp (\(handles.count) mục)"
+                if forceLatest {
+                    DispatchQueue.main.async {
+                        self.debugLog = "PTP OK • Chưa thấy ảnh nào (\(handles.count) mục)"
                     }
                 }
                 return
@@ -256,38 +268,42 @@ final class CameraTetherManager: NSObject, ObservableObject {
                 self.knownPTPHandles.insert(h)
             }
 
-            self.fetchPTPObject(camera: camera, handle: targetHandle, deleteAfter: !forceLatest)
+            let isTetherBuffer = !forceLatest && handles.count <= 3
+            self.fetchPTPObject(camera: camera, handle: targetHandle, deleteAfter: isTetherBuffer, tryMode: self.ptpCommandMode, triedModes: [])
         }
     }
 
-    private func fetchPTPObject(camera: ICCameraDevice, handle: UInt32, deleteAfter: Bool) {
+    private func fetchPTPObject(camera: ICCameraDevice, handle: UInt32, deleteAfter: Bool, tryMode: Int, triedModes: [Int]) {
         DispatchQueue.main.async {
-            self.statusText = String(format: "Đang kéo ảnh từ X-T2 (#%08X)...", handle)
-            self.debugLog = String(format: "GetObject 0x%08X...", handle)
+            self.statusText = String(format: "Đang tải ảnh từ X-T2 (#%08X)...", handle)
+            self.debugLog = String(format: "GetObject m%d #0x%08X...", tryMode, handle)
         }
 
-        // PTP 0x1009 GetObject(ObjectHandle)
-        let getCmd = makePTPCommand(opcode: 0x1009, params: [handle], mode: ptpCommandMode)
+        let getCmd = makePTPCommand(opcode: 0x1009, params: [handle], mode: tryMode)
         camera.requestSendPTPCommand(getCmd, outData: nil) { [weak self] inData, response, error in
             guard let self = self else { return }
-            defer { self.isPollingBusy = false }
 
             let respCode = self.parsePTPResponseCode(response)
-            if let error = error {
+            let payload = self.stripPTPDataContainerIfNeeded(inData, expectedOpcode: 0x1009)
+
+            // If failed or tiny payload (< 4 KB), automatically try the remaining PTP header modes
+            if error != nil || respCode != 0x2001 || payload.count < 4096 {
+                let nextTried = triedModes + [tryMode]
+                if let nextMode = [2, 1, 0].first(where: { !nextTried.contains($0) }) {
+                    self.fetchPTPObject(camera: camera, handle: handle, deleteAfter: deleteAfter, tryMode: nextMode, triedModes: nextTried)
+                    return
+                }
+                self.isPollingBusy = false
                 DispatchQueue.main.async {
-                    self.statusText = "Lỗi tải ảnh PTP: \(error.localizedDescription)"
-                    self.debugLog = "GetObject err: \(error.localizedDescription)"
+                    self.statusText = String(format: "Chưa kéo được ảnh #0x%08X (mã 0x%04X, %d B).", handle, respCode, payload.count)
+                    self.debugLog = String(format: "Fail m%d resp=0x%04X len=%dB", tryMode, respCode, payload.count)
                 }
                 return
             }
 
-            let payload = self.stripPTPDataContainerIfNeeded(inData, expectedOpcode: 0x1009)
-            guard !payload.isEmpty else {
-                DispatchQueue.main.async {
-                    self.debugLog = String(format: "GetObject 0x%08X rỗng (resp 0x%04X)", handle, respCode)
-                }
-                return
-            }
+            // Lock in the working mode!
+            self.ptpCommandMode = tryMode
+            self.isPollingBusy = false
 
             let sizeMB = Double(payload.count) / (1024.0 * 1024.0)
             if let image = self.decodeImage(from: payload) {
@@ -296,22 +312,74 @@ final class CameraTetherManager: NSObject, ObservableObject {
                     self.receivedCount += 1
                     self.lastFileName = name
                     self.statusText = String(format: "Đã nhận ảnh mới (%.1f MB)", sizeMB)
-                    self.debugLog = String(format: "Nhận OK #0x%08X (%.1f MB)", handle, sizeMB)
+                    self.debugLog = String(format: "OK m%d #0x%08X (%.1f MB)", tryMode, handle, sizeMB)
                     self.onNewPhotoCaptured?(image, name)
                 }
 
-                // Clear Fuji SDRAM buffer (DeleteObject 0x100B) so X-T2 stays ready for next shots
                 if deleteAfter {
-                    let delCmd = self.makePTPCommand(opcode: 0x100B, params: [handle], mode: self.ptpCommandMode)
+                    let delCmd = self.makePTPCommand(opcode: 0x100B, params: [handle], mode: tryMode)
                     camera.requestSendPTPCommand(delCmd, outData: nil) { _, _, _ in }
                 }
             } else {
+                let headHex = payload.prefix(12).map { String(format: "%02X", $0) }.joined(separator: " ")
                 DispatchQueue.main.async {
-                    self.statusText = "Nhận được file (%.1f MB) nhưng không đọc được định dạng — hãy chọn JPEG hoặc RAW+JPEG trên X-T2."
-                    self.debugLog = String(format: "Không giải mã được %.1f MB (#0x%08X)", sizeMB, handle)
+                    self.statusText = String(format: "Không giải mã được file (%.1f MB).", sizeMB)
+                    self.debugLog = "Head: \(headHex)"
                 }
             }
         }
+    }
+
+    // MARK: - Smart Decoder (JPEG + Fujifilm .RAF Embedded Full-Res JPEG + PTP Wrapper Fallback)
+
+    private func decodeImage(from data: Data) -> UIImage? {
+        if let direct = UIImage(data: data) {
+            return direct
+        }
+        if let rafImage = extractFujifilmRAFJPEG(from: data) {
+            return rafImage
+        }
+        if let scanned = extractEmbeddedJPEGByMarker(from: data) {
+            return scanned
+        }
+        if let ciImage = CIImage(data: data),
+           let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) {
+            return UIImage(cgImage: cgImage)
+        }
+        return nil
+    }
+
+    private func extractFujifilmRAFJPEG(from data: Data) -> UIImage? {
+        let magic = Data("FUJIFILMCCD-RAW ".utf8)
+        guard let magicRange = data.range(of: magic, options: [], in: 0..<min(data.count, 1024)) else {
+            return nil
+        }
+        let base = magicRange.lowerBound
+        guard data.count >= base + 92 else { return nil }
+
+        let jpegOffset = data.withUnsafeBytes { raw in
+            Int(UInt32(bigEndian: raw.load(fromByteOffset: base + 84, as: UInt32.self)))
+        }
+        let jpegLength = data.withUnsafeBytes { raw in
+            Int(UInt32(bigEndian: raw.load(fromByteOffset: base + 88, as: UInt32.self)))
+        }
+
+        let start = base + jpegOffset
+        let end = start + jpegLength
+        guard jpegLength > 1000, start >= base, end <= data.count else { return nil }
+
+        let jpegData = data.subdata(in: start..<end)
+        return UIImage(data: jpegData)
+    }
+
+    private func extractEmbeddedJPEGByMarker(from data: Data) -> UIImage? {
+        let soi = Data([0xFF, 0xD8, 0xFF])
+        let searchLimit = min(data.count, 262_144)
+        guard let startRange = data.range(of: soi, options: [], in: 0..<searchLimit) else {
+            return nil
+        }
+        let slice = data.subdata(in: startRange.lowerBound..<data.count)
+        return UIImage(data: slice)
     }
 
     // MARK: - Standard ICCameraFile Download
@@ -361,21 +429,10 @@ final class CameraTetherManager: NSObject, ObservableObject {
                 }
             } else {
                 DispatchQueue.main.async {
-                    self.statusText = "Không giải mã được \(fileName). Hãy bật JPEG hoặc RAW+JPEG trên máy."
+                    self.statusText = "Không giải mã được \(fileName)."
                 }
             }
         }
-    }
-
-    private func decodeImage(from data: Data) -> UIImage? {
-        if let direct = UIImage(data: data) {
-            return direct
-        }
-        if let ciImage = CIImage(data: data),
-           let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) {
-            return UIImage(cgImage: cgImage)
-        }
-        return nil
     }
 }
 
@@ -386,7 +443,7 @@ extension CameraTetherManager: ICDeviceBrowserDelegate {
         camera.delegate = self
         isCatalogReady = false
         ptpInitialized = false
-        ptpCommandMode = 0
+        ptpCommandMode = 2
         knownFileNames.removeAll()
         knownPTPHandles.removeAll()
 
