@@ -12,6 +12,16 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Prepare Sources folder
+        run: |
+          mkdir -p Sources
+          find . -maxdepth 3 -name "*.swift" -not -path "./Sources/*" -exec cp {} Sources/ \;
+          ls -la Sources
+          if [ -z "$(ls -A Sources)" ]; then
+            echo "Chua thay file .swift nao trong repo!"
+            exit 1
+          fi
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
