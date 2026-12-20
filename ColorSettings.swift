@@ -130,6 +130,14 @@ struct ColorSettings: Equatable, Codable {
         self.faceSlim = faceSlim
     }
 
+    enum CodingKeys: String, CodingKey {
+        case exposure, contrast, saturation, vibrance, temperature, tint, highlights, shadows, lutIntensity
+        case skinAutoEnabled, skinMasterLevel, skinSmooth, skinToneShift, skinEvenness, skinBrighten
+        case skinSaturation, skinGlow, skinReduceShine, skinDarkCircles, skinContrast
+        case skinFineDetail, skinMidBand, skinCoarseBand, skinShadows, skinHighlights, skinMaskFeather
+        case legStretch, legLinePosition, bodySlim, waistSlim, waistPosition, faceSlim
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0.0

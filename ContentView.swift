@@ -120,7 +120,7 @@ struct ContentView: View {
                             selectedTab = .camera
                         } label: {
                             Image(systemName: tetherManager.isConnected ? "cable.connector.horizontal" : "camera.badge.ellipsis")
-                                .foregroundStyle(tetherManager.isConnected ? .green : .orange)
+                                .foregroundStyle(tetherManager.isConnected ? Color.green : Color.orange)
                         }
                         Button {
                             exportCurrentPhoto()
@@ -296,7 +296,7 @@ struct ContentView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(undoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                        .foregroundStyle(undoStack.isEmpty ? Color.gray.opacity(0.45) : Color.white)
                 }
                 .disabled(undoStack.isEmpty)
 
@@ -307,7 +307,7 @@ struct ContentView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial, in: Circle())
-                        .foregroundStyle(redoStack.isEmpty ? .gray.opacity(0.45) : .white)
+                        .foregroundStyle(redoStack.isEmpty ? Color.gray.opacity(0.45) : Color.white)
                 }
                 .disabled(redoStack.isEmpty)
 
@@ -331,7 +331,7 @@ struct ContentView: View {
         VStack(spacing: 12) {
             Image(systemName: tetherManager.isConnected ? "cable.connector" : "camera.filters")
                 .font(.system(size: 44))
-                .foregroundStyle(tetherManager.isConnected ? .green : .secondary)
+                .foregroundStyle(tetherManager.isConnected ? Color.green : Color.secondary)
             Text(
                 tetherManager.isConnected
                 ? "Đã nối \(tetherManager.connectedCameraName ?? "máy ảnh"). Bấm chụp để nhận ảnh ngay!"
@@ -355,7 +355,7 @@ struct ContentView: View {
                             .font(.caption.weight(selectedTab == tab ? .semibold : .regular))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
-                            .foregroundStyle(selectedTab == tab ? .orange : .gray)
+                            .foregroundStyle(selectedTab == tab ? Color.orange : Color.gray)
                             .overlay(alignment: .bottom) {
                                 if selectedTab == tab {
                                     Rectangle()
@@ -482,7 +482,7 @@ struct ContentView: View {
                             : "AI chưa phát hiện người trong ảnh nên không chỉnh nền.")
                     )
                     .font(.caption2)
-                    .foregroundStyle(aiSubjectDetected ? .green : .secondary)
+                    .foregroundStyle(aiSubjectDetected ? Color.green : Color.secondary)
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -778,7 +778,7 @@ struct ContentView: View {
                     selectedSkinStyle == title ? Color.orange : Color.clear,
                     in: RoundedRectangle(cornerRadius: 10)
                 )
-                .foregroundStyle(selectedSkinStyle == title ? .black : .white)
+                .foregroundStyle(selectedSkinStyle == title ? Color.black : Color.white)
         }
     }
 
@@ -864,7 +864,7 @@ struct ContentView: View {
                     selectedPresetName == name ? Color.orange : Color(white: 0.18),
                     in: RoundedRectangle(cornerRadius: 12)
                 )
-                .foregroundStyle(selectedPresetName == name ? .black : .white)
+                .foregroundStyle(selectedPresetName == name ? Color.black : Color.white)
         }
     }
 

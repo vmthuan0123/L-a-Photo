@@ -1,3 +1,4 @@
+import CoreVideo
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import UIKit
