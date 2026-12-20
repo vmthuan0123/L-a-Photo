@@ -11,6 +11,42 @@ enum EditorTab: String, CaseIterable {
     case batch = "Hàng loạt"
 }
 
+struct DocumentPickerView: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onPick(url)
+            }
+        }
+    }
+}
+
+struct SavedUserPreset: Identifiable, Codable {
+    let id: UUID
+    let name: String
+    let settings: ColorSettings
+}
+
 struct ContentView: View {
     @StateObject private var tetherManager = CameraTetherManager()
 
@@ -20,14 +56,17 @@ struct ContentView: View {
 
     @State private var settings = ColorSettings.default
     @State private var selectedPresetName: String = "Ảnh gốc"
+    @State private var savedPresets: [SavedUserPreset] = []
     @State private var activeLUT: CubeLUTData?
     @State private var previewImage: UIImage?
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
 
-    @State private var showFileImporter = false
+    @State private var showDocumentPicker = false
     @State private var statusMessage: String?
     @State private var isExporting = false
+
+    private let savedPresetsKey = "AutoColorSavedUserPresets_v1"
 
     private var currentOriginal: UIImage? {
         guard loadedImages.indices.contains(currentIndex) else { return nil }
@@ -79,6 +118,7 @@ struct ContentView: View {
                 }
             }
             .onAppear {
+                loadSavedPresets()
                 tetherManager.onNewPhotoCaptured = { image, fileName in
                     handleCapturedPhoto(image, fileName: fileName)
                 }
@@ -93,12 +133,10 @@ struct ContentView: View {
             .onChange(of: currentIndex) { _ in
                 refreshPreview()
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.data, .xml, .plainText],
-                allowsMultipleSelection: false
-            ) { result in
-                handleFileImport(result)
+            .sheet(isPresented: $showDocumentPicker) {
+                DocumentPickerView { url in
+                    handlePickedURL(url)
+                }
             }
             .alert("Thông báo", isPresented: Binding(
                 get: { statusMessage != nil },
@@ -195,27 +233,46 @@ struct ContentView: View {
         Group {
             switch selectedTab {
             case .presets:
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(ColorPreset.builtIn) { preset in
+                VStack(alignment: .leading, spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(ColorPreset.builtIn) { preset in
+                                presetPill(name: preset.name, targetSettings: preset.settings)
+                            }
+                            ForEach(savedPresets) { userPreset in
+                                presetPill(name: userPreset.name, targetSettings: userPreset.settings)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            showDocumentPicker = true
+                        } label: {
+                            Label("Nhập .XMP / .CUBE", systemImage: "folder.badge.plus")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(.black)
+                        }
+                        if !savedPresets.isEmpty {
                             Button {
-                                settings = preset.settings
-                                selectedPresetName = preset.name
+                                savedPresets.removeAll()
+                                persistSavedPresets()
                             } label: {
-                                Text(preset.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                    .background(
-                                        selectedPresetName == preset.name ? Color.yellow : Color(white: 0.18),
-                                        in: RoundedRectangle(cornerRadius: 12)
-                                    )
-                                    .foregroundStyle(selectedPresetName == preset.name ? .black : .white)
+                                Text("Xóa preset đã nhập")
+                                    .font(.caption)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 10))
+                                    .foregroundStyle(.red)
                             }
                         }
                     }
-                    .padding()
+                    .padding(.horizontal)
                 }
+                .padding(.vertical, 12)
             case .adjust:
                 ScrollView {
                     VStack(spacing: 12) {
@@ -242,7 +299,7 @@ struct ContentView: View {
             case .lut:
                 VStack(spacing: 14) {
                     Button {
-                        showFileImporter = true
+                        showDocumentPicker = true
                     } label: {
                         Label("Nhập file LUT (.cube) hoặc Lightroom (.xmp)", systemImage: "folder.badge.plus")
                             .frame(maxWidth: .infinity)
@@ -266,7 +323,7 @@ struct ContentView: View {
                         }
                         sliderRow("Cường độ LUT", value: $settings.lutIntensity, range: 0...1)
                     } else {
-                        Text("Hỗ trợ 3D LUT .cube và preset Lightroom .xmp.")
+                        Text("Hỗ trợ 3D LUT .cube và preset Lightroom .xmp (tự lưu vào mục Preset).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -297,7 +354,7 @@ struct ContentView: View {
                             .font(.footnote)
                             .tint(.yellow)
 
-                        Toggle("Tự lưu ảnh đã chỉnh vào Photos", isOn: $tetherManager.autoSaveToPhotos)
+                        Toggle("Tự lưu ảnh vào Photos (tắt để tự bấm xuất)", isOn: $tetherManager.autoSaveToPhotos)
                             .font(.footnote)
                             .tint(.yellow)
 
@@ -371,6 +428,23 @@ struct ContentView: View {
         }
         .frame(height: 255)
         .background(Color(white: 0.1))
+    }
+
+    private func presetPill(name: String, targetSettings: ColorSettings) -> some View {
+        Button {
+            settings = targetSettings
+            selectedPresetName = name
+        } label: {
+            Text(name)
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(
+                    selectedPresetName == name ? Color.yellow : Color(white: 0.18),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .foregroundStyle(selectedPresetName == name ? .black : .white)
+        }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
@@ -449,28 +523,43 @@ struct ContentView: View {
         }
     }
 
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let ext = url.pathExtension.lowercased()
-            do {
-                if ext == "cube" {
-                    activeLUT = try PresetParser.parseCubeLUT(from: url)
-                    refreshPreview()
-                    statusMessage = "Đã nạp LUT: \(activeLUT?.name ?? "")"
-                } else if ext == "xmp" {
-                    settings = try PresetParser.parseXMP(from: url)
-                    selectedPresetName = url.deletingPathExtension().lastPathComponent
-                    statusMessage = "Đã áp dụng preset Lightroom (.xmp)."
-                } else {
-                    statusMessage = "Vui lòng chọn file có đuôi .cube hoặc .xmp."
+    private func handlePickedURL(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        let baseName = url.deletingPathExtension().lastPathComponent
+        do {
+            if ext == "cube" {
+                activeLUT = try PresetParser.parseCubeLUT(from: url)
+                refreshPreview()
+                statusMessage = "Đã nạp LUT: \(baseName)"
+            } else if ext == "xmp" {
+                let parsed = try PresetParser.parseXMP(from: url)
+                settings = parsed
+                selectedPresetName = baseName
+                if !savedPresets.contains(where: { $0.name == baseName }) {
+                    savedPresets.append(SavedUserPreset(id: UUID(), name: baseName, settings: parsed))
+                    persistSavedPresets()
                 }
-            } catch {
-                statusMessage = "Lỗi đọc file: \(error.localizedDescription)"
+                refreshPreview()
+                statusMessage = "Đã nạp và lưu preset: \(baseName)"
+            } else {
+                statusMessage = "File \(url.lastPathComponent) chưa hỗ trợ — hãy chọn file đuôi .cube hoặc .xmp."
             }
-        case .failure(let error):
-            statusMessage = "Không thể mở file: \(error.localizedDescription)"
+        } catch {
+            statusMessage = "Lỗi đọc file: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadSavedPresets() {
+        guard let data = UserDefaults.standard.data(forKey: savedPresetsKey),
+              let decoded = try? JSONDecoder().decode([SavedUserPreset].self, from: data) else {
+            return
+        }
+        savedPresets = decoded
+    }
+
+    private func persistSavedPresets() {
+        if let data = try? JSONEncoder().encode(savedPresets) {
+            UserDefaults.standard.set(data, forKey: savedPresetsKey)
         }
     }
 

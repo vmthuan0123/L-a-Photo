@@ -12,7 +12,7 @@ final class CameraTetherManager: NSObject, ObservableObject {
     @Published var receivedCount: Int = 0
     @Published var lastFileName: String?
     @Published var autoApplyPreset: Bool = true
-    @Published var autoSaveToPhotos: Bool = true
+    @Published var autoSaveToPhotos: Bool = false
 
     var onNewPhotoCaptured: ((UIImage, String) -> Void)?
 
