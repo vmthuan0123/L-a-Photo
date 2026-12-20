@@ -1,0 +1,27 @@
+name: AutoColorInternal
+options:
+  bundleIdPrefix: com.internal
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  AutoColorInternal:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.internal.autocolor
+        PRODUCT_NAME: AutoColorInternal
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Ứng dụng cần quyền truy cập thư viện ảnh để mở và chỉnh màu ảnh."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu ảnh đã chỉnh màu vào thư viện Photos."
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
