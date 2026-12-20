@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 enum EditorTab: String, CaseIterable {
     case presets = "Preset"
     case adjust = "Chỉnh màu"
+    case skin = "Chỉnh da"
+    case body = "Chỉnh dáng"
     case lut = "LUT / XMP"
     case camera = "Máy ảnh"
     case batch = "Hàng loạt"
@@ -61,6 +63,12 @@ struct ContentView: View {
     @State private var previewImage: UIImage?
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
+
+    // Zoom & Pan & Swipe states
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
 
     @State private var showDocumentPicker = false
     @State private var statusMessage: String?
@@ -131,6 +139,7 @@ struct ContentView: View {
                 refreshPreview()
             }
             .onChange(of: currentIndex) { _ in
+                resetZoom()
                 refreshPreview()
             }
             .sheet(isPresented: $showDocumentPicker) {
@@ -156,14 +165,69 @@ struct ContentView: View {
                 Image(uiImage: display)
                     .resizable()
                     .scaledToFit()
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
                     .padding(8)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                            if zoomScale > 1.05 {
+                                resetZoom()
+                            } else {
+                                zoomScale = 2.5
+                                lastZoomScale = 2.5
+                            }
+                        }
+                    }
                     .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { _ in isShowingOriginal = true }
-                            .onEnded { _ in isShowingOriginal = false }
+                        MagnificationGesture()
+                            .onChanged { value in
+                                let next = lastZoomScale * value
+                                zoomScale = min(max(next, 1.0), 5.0)
+                                if zoomScale <= 1.01 {
+                                    panOffset = .zero
+                                    lastPanOffset = .zero
+                                }
+                            }
+                            .onEnded { _ in
+                                lastZoomScale = zoomScale
+                                if zoomScale <= 1.01 {
+                                    resetZoom()
+                                }
+                            }
                     )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12)
+                            .onChanged { value in
+                                if zoomScale > 1.05 {
+                                    panOffset = CGSize(
+                                        width: lastPanOffset.width + value.translation.width,
+                                        height: lastPanOffset.height + value.translation.height
+                                    )
+                                }
+                            }
+                            .onEnded { value in
+                                if zoomScale > 1.05 {
+                                    lastPanOffset = panOffset
+                                } else if loadedImages.count > 1 {
+                                    // Swipe left/right to switch photos when at 1x zoom
+                                    if value.translation.width < -50 && currentIndex < loadedImages.count - 1 {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            currentIndex += 1
+                                        }
+                                    } else if value.translation.width > 50 && currentIndex > 0 {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            currentIndex -= 1
+                                        }
+                                    }
+                                }
+                            }
+                    )
+
+                // Overlay badges
                 VStack {
-                    HStack {
+                    HStack(spacing: 8) {
                         if tetherManager.isConnected {
                             HStack(spacing: 5) {
                                 Circle()
@@ -175,22 +239,49 @@ struct ContentView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
-                        } else if loadedImages.count > 1 {
-                            Text("Ảnh \(currentIndex + 1)/\(loadedImages.count)")
+                        }
+                        if loadedImages.count > 1 {
+                            Text("\(currentIndex + 1)/\(loadedImages.count)")
                                 .font(.caption.bold())
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(.ultraThinMaterial, in: Capsule())
                         }
+                        if zoomScale > 1.05 {
+                            Button {
+                                withAnimation(.spring(response: 0.25)) { resetZoom() }
+                            } label: {
+                                Text(String(format: "%.1fx", zoomScale))
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Color.yellow, in: Capsule())
+                                    .foregroundStyle(.black)
+                            }
+                        }
                         Spacer()
-                        Text(isShowingOriginal ? "ẢNH GỐC" : "Giữ để xem gốc")
+                        Text(isShowingOriginal ? "ẢNH GỐC" : "Giữ xem gốc")
                             .font(.caption.bold())
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in isShowingOriginal = true }
+                                    .onEnded { _ in isShowingOriginal = false }
+                            )
                     }
                     .padding(12)
                     Spacer()
+                    if loadedImages.count > 1 && zoomScale <= 1.05 {
+                        Text("Vuốt trái/phải đổi ảnh • Chụm 2 ngón để zoom")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.4), in: Capsule())
+                            .padding(.bottom, 8)
+                    }
                 }
             } else {
                 VStack(spacing: 12) {
@@ -213,18 +304,28 @@ struct ContentView: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(EditorTab.allCases, id: \.self) { tab in
-                Button {
-                    selectedTab = tab
-                } label: {
-                    Text(tab.rawValue)
-                        .font(.caption.weight(selectedTab == tab ? .semibold : .regular))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(selectedTab == tab ? .yellow : .gray)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(EditorTab.allCases, id: \.self) { tab in
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.caption.weight(selectedTab == tab ? .semibold : .regular))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .foregroundStyle(selectedTab == tab ? .yellow : .gray)
+                            .overlay(alignment: .bottom) {
+                                if selectedTab == tab {
+                                    Rectangle()
+                                        .fill(Color.yellow)
+                                        .frame(height: 2)
+                                }
+                            }
+                    }
                 }
             }
+            .padding(.horizontal, 8)
         }
         .background(Color(white: 0.12))
     }
@@ -261,7 +362,7 @@ struct ContentView: View {
                                 savedPresets.removeAll()
                                 persistSavedPresets()
                             } label: {
-                                Text("Xóa preset đã nhập")
+                                Text("Xóa preset nhập")
                                     .font(.caption)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 10)
@@ -273,6 +374,7 @@ struct ContentView: View {
                     .padding(.horizontal)
                 }
                 .padding(.vertical, 12)
+
             case .adjust:
                 ScrollView {
                     VStack(spacing: 12) {
@@ -284,8 +386,7 @@ struct ContentView: View {
                         sliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
                         sliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
                         sliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
-                        sliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...1)
-                        Button("Đặt lại mặc định") {
+                        Button("Đặt lại tất cả") {
                             settings = .default
                             selectedPresetName = "Ảnh gốc"
                             activeLUT = nil
@@ -296,6 +397,57 @@ struct ContentView: View {
                     }
                     .padding()
                 }
+
+            case .skin:
+                ScrollView {
+                    VStack(spacing: 12) {
+                        sliderRow("Làm mịn da", value: $settings.skinSmooth, range: 0...1)
+                        sliderRow("Giảm mụn / khuyết điểm", value: $settings.blemishReduce, range: 0...1)
+                        sliderRow("Sáng da", value: $settings.skinBrighten, range: 0...1)
+                        sliderRow("Tông da (Trắng hồng ↔ Ấm)", value: $settings.skinWarmth, range: -1...1)
+                        sliderRow("Giữ nét mắt & tóc", value: $settings.sharpen, range: 0...1)
+                        Button("Đặt lại chỉnh da") {
+                            settings.skinSmooth = 0
+                            settings.blemishReduce = 0
+                            settings.skinBrighten = 0
+                            settings.skinWarmth = 0
+                            settings.sharpen = 0
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .padding(.top, 4)
+                    }
+                    .padding()
+                }
+
+            case .body:
+                ScrollView {
+                    VStack(spacing: 12) {
+                        sliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
+                        if settings.legStretch > 0.01 {
+                            sliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
+                        }
+                        sliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
+                        sliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
+                        if settings.waistSlim > 0.01 {
+                            sliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
+                        }
+                        sliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
+                        Button("Đặt lại chỉnh dáng") {
+                            settings.legStretch = 0
+                            settings.legLinePosition = 0.58
+                            settings.bodySlim = 0
+                            settings.waistSlim = 0
+                            settings.waistPosition = 0.48
+                            settings.faceSlim = 0
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .padding(.top, 4)
+                    }
+                    .padding()
+                }
+
             case .lut:
                 VStack(spacing: 14) {
                     Button {
@@ -329,6 +481,7 @@ struct ContentView: View {
                     }
                 }
                 .padding()
+
             case .camera:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 9) {
@@ -390,6 +543,7 @@ struct ContentView: View {
                     }
                     .padding()
                 }
+
             case .batch:
                 VStack(spacing: 12) {
                     if loadedImages.count > 1 {
@@ -428,6 +582,13 @@ struct ContentView: View {
         }
         .frame(height: 255)
         .background(Color(white: 0.1))
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        lastZoomScale = 1.0
+        panOffset = .zero
+        lastPanOffset = .zero
     }
 
     private func presetPill(name: String, targetSettings: ColorSettings) -> some View {
@@ -503,6 +664,7 @@ struct ContentView: View {
             await MainActor.run {
                 loadedImages = images
                 currentIndex = 0
+                resetZoom()
                 refreshPreview()
             }
         }
