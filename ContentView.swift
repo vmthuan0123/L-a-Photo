@@ -99,6 +99,9 @@ struct ContentView: View {
     @State private var previewImage: UIImage?
     @State private var aiSubjectDetected: Bool = false
     @State private var aiFaceDetected: Bool = false
+    @State private var lastSubjectAnalysis: SubjectAnalysisResult? = nil
+    @State private var detectedSceneSummary: String = ""
+    @State private var showAIOverlay: Bool = false
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
     @State private var selectedColorSubTab: ColorSubTab = .basic
@@ -275,6 +278,13 @@ struct ContentView: View {
                             }
                     )
 
+                if showAIOverlay, let analysis = lastSubjectAnalysis, !isShowingOriginal {
+                    aiDiagnosticOverlay(image: display, analysis: analysis)
+                        .scaleEffect(zoomScale)
+                        .offset(panOffset)
+                        .allowsHitTesting(false)
+                }
+
                 if selectedTab == .body, activeBrushTool != nil {
                     liquifyTouchOverlay(image: display)
                 }
@@ -284,6 +294,88 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func aiDiagnosticOverlay(image: UIImage, analysis: SubjectAnalysisResult) -> some View {
+        GeometryReader { geo in
+            Canvas { ctx, size in
+                let ext = analysis.imageExtent
+                guard ext.width > 1, ext.height > 1 else { return }
+                let pad: CGFloat = 8
+                let availW = max(1, size.width - pad * 2)
+                let availH = max(1, size.height - pad * 2)
+                let imgAspect = ext.width / ext.height
+                let viewAspect = availW / availH
+
+                let fitW: CGFloat
+                let fitH: CGFloat
+                if imgAspect > viewAspect {
+                    fitW = availW
+                    fitH = availW / imgAspect
+                } else {
+                    fitH = availH
+                    fitW = availH * imgAspect
+                }
+                let originX = (size.width - fitW) * 0.5
+                let originY = (size.height - fitH) * 0.5
+
+                func toView(_ pt: CGPoint) -> CGPoint {
+                    let nx = pt.x / ext.width
+                    let ny = 1.0 - (pt.y / ext.height)
+                    return CGPoint(x: originX + nx * fitW, y: originY + ny * fitH)
+                }
+
+                // Draw detected body skeletons & waist markers
+                let bonePairs: [(String, String)] = [
+                    ("neck", "leftShoulder"), ("neck", "rightShoulder"),
+                    ("leftShoulder", "leftElbow"), ("leftElbow", "leftWrist"),
+                    ("rightShoulder", "rightElbow"), ("rightElbow", "rightWrist"),
+                    ("leftShoulder", "leftHip"), ("rightShoulder", "rightHip"),
+                    ("leftHip", "rightHip"),
+                    ("leftHip", "leftKnee"), ("leftKnee", "leftAnkle"),
+                    ("rightHip", "rightKnee"), ("rightKnee", "rightAnkle")
+                ]
+
+                for body in analysis.bodies {
+                    for (aKey, bKey) in bonePairs {
+                        if let pa = body.joints[aKey], let pb = body.joints[bKey] {
+                            var path = Path()
+                            path.move(to: toView(pa))
+                            path.addLine(to: toView(pb))
+                            ctx.stroke(path, with: .color(Color.cyan.opacity(0.85)), lineWidth: 2.0)
+                        }
+                    }
+                    for (_, pt) in body.joints {
+                        let vp = toView(pt)
+                        let dot = CGRect(x: vp.x - 3.5, y: vp.y - 3.5, width: 7, height: 7)
+                        ctx.fill(Path(ellipseIn: dot), with: .color(Color.cyan))
+                    }
+                    if let waist = body.waistCenter {
+                        let vp = toView(waist)
+                        let ring = CGRect(x: vp.x - 7, y: vp.y - 7, width: 14, height: 14)
+                        ctx.stroke(Path(ellipseIn: ring), with: .color(Color.yellow), lineWidth: 2.0)
+                    }
+                }
+
+                // Draw detected 76-point face landmarks
+                for face in analysis.faces {
+                    if face.contour.count >= 3 {
+                        var cPath = Path()
+                        for (idx, pt) in face.contour.enumerated() {
+                            let vp = toView(pt)
+                            if idx == 0 { cPath.move(to: vp) } else { cPath.addLine(to: vp) }
+                        }
+                        ctx.stroke(cPath, with: .color(Color.orange.opacity(0.9)), lineWidth: 1.8)
+                    }
+                    let featureCenters = [face.leftEyeCenter, face.rightEyeCenter, face.noseCenter, face.mouthCenter].compactMap { $0 }
+                    for pt in featureCenters {
+                        let vp = toView(pt)
+                        let dot = CGRect(x: vp.x - 3, y: vp.y - 3, width: 6, height: 6)
+                        ctx.fill(Path(ellipseIn: dot), with: .color(Color.orange))
+                    }
+                }
+            }
+        }
     }
 
     private func liquifyTouchOverlay(image: UIImage) -> some View {
@@ -475,13 +567,30 @@ struct ContentView: View {
                             .background(Color.orange, in: Capsule())
                             .foregroundStyle(Color.black)
                     }
-                } else if aiSubjectDetected {
-                    Label("AI Chủ thể", systemImage: "person.fill.checkmark")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.25), in: Capsule())
-                        .foregroundStyle(.green)
+                } else {
+                    HStack(spacing: 6) {
+                        if !detectedSceneSummary.isEmpty {
+                            Label(detectedSceneSummary, systemImage: aiSubjectDetected ? "sparkles" : "sun.max")
+                                .font(.caption2.bold())
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.green.opacity(0.22), in: Capsule())
+                                .foregroundStyle(Color.green)
+                        }
+                        if lastSubjectAnalysis != nil {
+                            Button {
+                                showAIOverlay.toggle()
+                            } label: {
+                                Label(showAIOverlay ? "Ẩn khung AI" : "Khung AI", systemImage: showAIOverlay ? "eye.fill" : "viewfinder")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(showAIOverlay ? Color.cyan : Color(white: 0.2), in: Capsule())
+                                    .foregroundStyle(showAIOverlay ? Color.black : Color.white)
+                            }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -893,10 +1002,11 @@ struct ContentView: View {
         isRunningAIAuto = true
         let currentSettings = settings
         DispatchQueue.global(qos: .userInitiated).async {
-            let autoSettings = ImageProcessor.shared.computeAIAutoColor(for: original, baseSettings: currentSettings)
+            let (autoSettings, sceneSummary) = ImageProcessor.shared.computeAIAutoColor(for: original, baseSettings: currentSettings)
             DispatchQueue.main.async {
                 self.pushUndoSnapshot()
                 self.settings = autoSettings
+                self.detectedSceneSummary = sceneSummary
                 self.isRunningAIAuto = false
             }
         }
@@ -1557,6 +1667,8 @@ struct ContentView: View {
                 self.previewImage = rendered
                 self.aiSubjectDetected = subject.hasPerson
                 self.aiFaceDetected = subject.hasFace
+                self.lastSubjectAnalysis = subject
+                self.detectedSceneSummary = subject.sceneSummary
             }
             if shouldAutoSave {
                 self.saveSingleRenderedToPhotos(rendered)
@@ -1598,6 +1710,8 @@ struct ContentView: View {
             previewImage = nil
             aiSubjectDetected = false
             aiFaceDetected = false
+            lastSubjectAnalysis = nil
+            detectedSceneSummary = ""
             return
         }
         let currentSettings = settings
@@ -1608,6 +1722,8 @@ struct ContentView: View {
                 self.previewImage = rendered
                 self.aiSubjectDetected = subject.hasPerson
                 self.aiFaceDetected = subject.hasFace
+                self.lastSubjectAnalysis = subject
+                self.detectedSceneSummary = subject.sceneSummary
             }
         }
     }
