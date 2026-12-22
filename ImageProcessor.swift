@@ -135,6 +135,144 @@ final class ImageProcessor {
         return result
     }
 
+
+    // MARK: - AI Tự động chuẩn hóa (Histogram + Gray-World WB + Vision Chủ thể)
+    func computeAIAutoColor(for image: UIImage, baseSettings: ColorSettings) -> ColorSettings {
+        guard let baseCI = CIImage(image: image) else { return baseSettings }
+        let oriented = baseCI.oriented(forExifOrientation: exifOrientation(from: image.imageOrientation))
+        let extent = oriented.extent
+        let subject = analyzeSubject(for: image)
+
+        // Downscale for ultra-fast histogram & average analysis
+        let maxSide = max(extent.width, extent.height)
+        let scale = maxSide > 512 ? (512.0 / maxSide) : 1.0
+        let small = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let smallExtent = small.extent
+
+        // 1. Measure overall RGB average
+        var avgRGBA: [UInt8] = [128, 128, 128, 255]
+        if let avgFilter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: small,
+            kCIInputExtentKey: CIVector(cgRect: smallExtent)
+        ]), let avgImg = avgFilter.outputImage {
+            context.render(avgImg, toBitmap: &avgRGBA, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
+
+        let avgR = Double(avgRGBA[0]) / 255.0
+        let avgG = Double(avgRGBA[1]) / 255.0
+        let avgB = Double(avgRGBA[2]) / 255.0
+        var targetLuma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
+
+        // 2. If AI detected a person subject, also measure subject brightness to rescue backlit portraits!
+        var subjectPopExp: Double = 0.0
+        if let personMask = subject.personMask {
+            let smallMask = personMask.transformed(by: CGAffineTransform(scaleX: scale, y: scale)).cropped(to: smallExtent)
+            let mult = CIFilter.multiplyCompositing()
+            mult.inputImage = small
+            mult.backgroundImage = smallMask
+            if let maskedSub = mult.outputImage,
+               let subAvgF = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: maskedSub, kCIInputExtentKey: CIVector(cgRect: smallExtent)]),
+               let maskAvgF = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: smallMask, kCIInputExtentKey: CIVector(cgRect: smallExtent)]),
+               let subAvgImg = subAvgF.outputImage,
+               let maskAvgImg = maskAvgF.outputImage {
+                var subPix: [UInt8] = [0, 0, 0, 255]
+                var maskPix: [UInt8] = [0, 0, 0, 255]
+                context.render(subAvgImg, toBitmap: &subPix, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                context.render(maskAvgImg, toBitmap: &maskPix, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let coverage = max(0.05, Double(maskPix[0]) / 255.0)
+                let subR = min(1.0, (Double(subPix[0]) / 255.0) / coverage)
+                let subG = min(1.0, (Double(subPix[1]) / 255.0) / coverage)
+                let subB = min(1.0, (Double(subPix[2]) / 255.0) / coverage)
+                let subLuma = 0.299 * subR + 0.587 * subG + 0.114 * subB
+                // If subject is noticeably darker than background (backlit), gently lift subject exposure via AI Regional mask!
+                if subLuma < targetLuma - 0.06 {
+                    subjectPopExp = min(35.0, (targetLuma - subLuma) * 110.0)
+                }
+                // Blend subject luminance weight into overall metering
+                targetLuma = targetLuma * 0.45 + subLuma * 0.55
+            }
+        }
+
+        // 3. Measure 64-bin luminance histogram for dynamic range (blacks/whites/contrast/dehaze)
+        var histData = [Float](repeating: 0, count: 64 * 4)
+        if let histFilter = CIFilter(name: "CIAreaHistogram", parameters: [
+            kCIInputImageKey: small,
+            kCIInputExtentKey: CIVector(cgRect: smallExtent),
+            "inputCount": 64,
+            "inputScale": 1.0
+        ]), let histImg = histFilter.outputImage {
+            context.render(histImg, toBitmap: &histData, rowBytes: 64 * 4 * MemoryLayout<Float>.size, bounds: CGRect(x: 0, y: 0, width: 64, height: 1), format: .RGBAf, colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
+
+        var lumaBins = [Double](repeating: 0, count: 64)
+        var totalWeight: Double = 0.0
+        for i in 0..<64 {
+            let v = Double(histData[i * 4]) * 0.299 + Double(histData[i * 4 + 1]) * 0.587 + Double(histData[i * 4 + 2]) * 0.114
+            lumaBins[i] = max(0.0, v)
+            totalWeight += lumaBins[i]
+        }
+
+        var p05: Double = 0.05
+        var p95: Double = 0.95
+        if totalWeight > 0.0001 {
+            var acc: Double = 0.0
+            var foundLow = false
+            for i in 0..<64 {
+                acc += lumaBins[i] / totalWeight
+                if !foundLow && acc >= 0.04 {
+                    p05 = Double(i) / 63.0
+                    foundLow = true
+                }
+                if acc >= 0.96 {
+                    p95 = Double(i) / 63.0
+                    break
+                }
+            }
+        }
+        let dynamicSpan = max(0.15, p95 - p05)
+
+        var next = baseSettings
+        next.isBlackAndWhite = false
+
+        // Balanced exposure targeting ~0.48 mid-gray (gentle, natural limits)
+        let desiredLuma = 0.48
+        let evDelta = max(-0.85, min(0.95, (desiredLuma - targetLuma) * 2.1))
+        next.exposure = evDelta
+
+        // Soft Gray-World White Balance correction (45% strength to preserve natural mood)
+        let rbDiff = avgB - avgR
+        next.temperature = max(-35.0, min(35.0, rbDiff * 130.0))
+        let gExcess = avgG - (avgR + avgB) * 0.5
+        next.tint = max(-25.0, min(25.0, gExcess * 120.0))
+
+        // Dynamic range & contrast
+        if dynamicSpan < 0.65 {
+            next.contrast = min(1.22, 1.0 + (0.70 - dynamicSpan) * 0.45)
+            next.dehaze = min(28.0, (0.70 - dynamicSpan) * 55.0)
+            next.clarity = 12.0
+        } else {
+            next.contrast = 1.04
+            next.dehaze = 5.0
+            next.clarity = 8.0
+        }
+
+        // Highlights & Shadows recovery
+        next.highlights = p95 > 0.90 ? 0.84 : 0.94
+        next.shadows = p05 < 0.12 ? 0.28 : 0.12
+        next.whites = p95 < 0.84 ? min(35.0, (0.88 - p95) * 140.0) : 0.0
+        next.blacks = p05 > 0.14 ? max(-35.0, -(p05 - 0.10) * 140.0) : 0.0
+
+        // Natural vibrancy boost
+        next.vibrance = 0.18
+        next.saturation = 1.04
+        next.texture = 8.0
+
+        // Apply AI subject fill-light if backlit
+        next.aiSubjectExposure = subjectPopExp
+
+        return next
+    }
+
     func render(image: UIImage, settings: ColorSettings, lut: CubeLUTData?) -> (UIImage, SubjectAnalysisResult) {
         guard let baseCI = CIImage(image: image) else {
             return (image, SubjectAnalysisResult(hasPerson: false, hasFace: false, personMask: nil))
@@ -186,6 +324,86 @@ final class ImageProcessor {
             if let out = filter.outputImage { current = out }
         }
 
+        // Điểm trắng, Điểm đen & Đường cong (Tone Curve)
+        if abs(settings.whites) > 0.5 || abs(settings.blacks) > 0.5 ||
+           abs(settings.curveHighlights) > 0.5 || abs(settings.curveMidtones) > 0.5 || abs(settings.curveShadows) > 0.5 {
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = current
+            let bShift = CGFloat(settings.blacks / 100.0) * 0.18
+            let sShift = CGFloat(settings.curveShadows / 100.0) * 0.18
+            let mShift = CGFloat(settings.curveMidtones / 100.0) * 0.18
+            let hShift = CGFloat(settings.curveHighlights / 100.0) * 0.18
+            let wShift = CGFloat(settings.whites / 100.0) * 0.18
+
+            curve.point0 = CGPoint(x: 0.0, y: max(0.0, min(0.35, 0.0 + bShift)))
+            curve.point1 = CGPoint(x: 0.25, y: max(0.05, min(0.55, 0.25 + sShift + bShift * 0.4)))
+            curve.point2 = CGPoint(x: 0.50, y: max(0.15, min(0.85, 0.50 + mShift)))
+            curve.point3 = CGPoint(x: 0.75, y: max(0.45, min(0.96, 0.75 + hShift + wShift * 0.4)))
+            curve.point4 = CGPoint(x: 1.0, y: max(0.65, min(1.0, 1.0 + wShift)))
+            if let out = curve.outputImage { current = out }
+        }
+
+        // Khử mờ (Dehaze)
+        if abs(settings.dehaze) > 0.5 {
+            let d = Float(settings.dehaze / 100.0)
+            let cc = CIFilter.colorControls()
+            cc.inputImage = current
+            cc.contrast = max(0.65, min(1.45, 1.0 + d * 0.28))
+            cc.saturation = max(0.5, min(1.5, 1.0 + d * 0.22))
+            if let out = cc.outputImage { current = out }
+
+            let gamma = CIFilter.gammaAdjust()
+            gamma.inputImage = current
+            gamma.power = max(0.65, min(1.45, 1.0 + d * 0.22))
+            if let out = gamma.outputImage { current = out }
+        }
+
+        // Texture (chi tiết nhỏ) & Clarity (tương phản cục bộ vùng trung)
+        if abs(settings.texture) > 0.5 {
+            if settings.texture > 0 {
+                let usm = CIFilter.unsharpMask()
+                usm.inputImage = current.clampedToExtent()
+                usm.radius = max(1.0, resScale * 2.0)
+                usm.intensity = Float(settings.texture / 100.0) * 0.85
+                if let out = usm.outputImage?.cropped(to: extent) { current = out }
+            } else {
+                let soft = CIFilter.gaussianBlur()
+                soft.inputImage = current.clampedToExtent()
+                soft.radius = max(0.8, resScale * Float(-settings.texture / 100.0) * 2.5)
+                if let blurred = soft.outputImage?.cropped(to: extent) {
+                    let mix = CIFilter.dissolveTransition()
+                    mix.inputImage = current
+                    mix.targetImage = blurred
+                    mix.time = Float(-settings.texture / 100.0) * 0.45
+                    if let out = mix.outputImage { current = out }
+                }
+            }
+        }
+
+        if abs(settings.clarity) > 0.5 {
+            if settings.clarity > 0 {
+                let usm = CIFilter.unsharpMask()
+                usm.inputImage = current.clampedToExtent()
+                usm.radius = max(8.0, resScale * 18.0)
+                usm.intensity = Float(settings.clarity / 100.0) * 0.75
+                if let out = usm.outputImage?.cropped(to: extent) { current = out }
+            } else {
+                let bloom = CIFilter.bloom()
+                bloom.inputImage = current.clampedToExtent()
+                bloom.radius = max(6.0, resScale * 14.0)
+                bloom.intensity = Float(-settings.clarity / 100.0) * 0.45
+                if let out = bloom.outputImage?.cropped(to: extent) { current = out }
+            }
+        }
+
+        // Đen trắng (B&W)
+        if settings.isBlackAndWhite {
+            let bw = CIFilter.colorControls()
+            bw.inputImage = current
+            bw.saturation = 0.0
+            if let out = bw.outputImage { current = out }
+        }
+
         // MARK: - 2. 3D LUT (.cube)
         if let lut = lut, settings.lutIntensity > 0.01 {
             let cube = CIFilter.colorCubeWithColorSpace()
@@ -206,8 +424,17 @@ final class ImageProcessor {
             }
         }
 
-        // MARK: - 3. AI Chỉnh da 3 dải tần số (CHỈ tác động lên vùng da của chủ thể, giữ nguyên 100% nền)
+        // MARK: - 3. AI Theo vùng (Chủ thể vs Hậu cảnh) & AI Chỉnh da 3 dải tần số
         let subjectInfo = analyzeSubject(for: image)
+        if settings.hasAnyRegionalAIAdjustment, let personMask = subjectInfo.personMask {
+            current = applyAIRegionalGrading(
+                base: current,
+                extent: extent,
+                resScale: resScale,
+                personMask: personMask,
+                settings: settings
+            )
+        }
         if settings.hasAnySkinAdjustment, let personMask = subjectInfo.personMask {
             current = applyAISubjectSkinRetouch(
                 base: current,
@@ -243,6 +470,51 @@ final class ImageProcessor {
             }
         }
 
+        // MARK: - 4b. Chi tiết (Nét, Khử nhiễu) & Hiệu ứng (Vignette, Hạt phim)
+        if settings.detailNoiseReduce > 0.5 {
+            let nr = CIFilter.noiseReduction()
+            nr.inputImage = current
+            nr.noiseLevel = Float(settings.detailNoiseReduce / 100.0) * 0.08
+            nr.sharpness = 0.4
+            if let out = nr.outputImage { current = out }
+        }
+
+        if settings.detailSharpen > 0.5 {
+            let sharp = CIFilter.sharpenLuminance()
+            sharp.inputImage = current
+            sharp.sharpness = Float(settings.detailSharpen / 100.0) * 1.4
+            if let out = sharp.outputImage { current = out }
+        }
+
+        if abs(settings.effectVignette) > 0.5 {
+            let vig = CIFilter.vignette()
+            vig.inputImage = current
+            vig.intensity = Float(-settings.effectVignette / 100.0) * 1.8
+            vig.radius = Float(max(extent.width, extent.height) * 0.0025 + 1.4)
+            if let out = vig.outputImage?.cropped(to: extent) { current = out }
+        }
+
+        if settings.effectGrain > 0.5 {
+            let noiseGen = CIFilter.randomGenerator()
+            if let rawNoise = noiseGen.outputImage?.cropped(to: extent) {
+                let grayNoise = CIFilter.colorControls()
+                grayNoise.inputImage = rawNoise
+                grayNoise.saturation = 0.0
+                if let monoNoise = grayNoise.outputImage {
+                    let softLight = CIFilter.softLightBlendMode()
+                    softLight.inputImage = monoNoise
+                    softLight.backgroundImage = current
+                    if let grained = softLight.outputImage?.cropped(to: extent) {
+                        let mix = CIFilter.dissolveTransition()
+                        mix.inputImage = current
+                        mix.targetImage = grained
+                        mix.time = Float(settings.effectGrain / 100.0) * 0.25
+                        if let out = mix.outputImage { current = out }
+                    }
+                }
+            }
+        }
+
         guard let cgImage = context.createCGImage(current, from: extent) else {
             return (image, subjectInfo)
         }
@@ -257,81 +529,139 @@ final class ImageProcessor {
             )
         }
 
+        if settings.rotationQuarters % 4 != 0 || settings.flipHorizontal || settings.cropAspectIndex != 0 {
+            finalImage = applyCropAndRotate(
+                image: finalImage,
+                quarters: settings.rotationQuarters,
+                flipH: settings.flipHorizontal,
+                aspectIndex: settings.cropAspectIndex
+            )
+        }
+
         return (finalImage, subjectInfo)
     }
 
 
-    // Fast GPU-only render for Live View Monitor (skips Vision AI & body warp to keep high FPS)
-    func renderFastLiveView(image: UIImage, settings: ColorSettings, lut: CubeLUTData?) -> UIImage {
-        guard let baseCI = CIImage(image: image) else { return image }
-        let oriented = baseCI.oriented(forExifOrientation: exifOrientation(from: image.imageOrientation))
-        var current = oriented
-        let extent = oriented.extent
+    private func applyAIRegionalGrading(
+        base: CIImage,
+        extent: CGRect,
+        resScale: Float,
+        personMask: CIImage,
+        settings: ColorSettings
+    ) -> CIImage {
+        var result = base
+        let softMaskFilter = CIFilter.gaussianBlur()
+        softMaskFilter.inputImage = personMask.clampedToExtent()
+        softMaskFilter.radius = max(2.0, resScale * 4.5)
+        let subjectMask = softMaskFilter.outputImage?.cropped(to: extent) ?? personMask
 
-        if abs(settings.exposure) > 0.001 {
-            let filter = CIFilter.exposureAdjust()
-            filter.inputImage = current
-            filter.ev = Float(settings.exposure)
-            if let out = filter.outputImage { current = out }
+        // 1. Chủ thể (AI Subject)
+        if abs(settings.aiSubjectExposure) > 0.5 || abs(settings.aiSubjectContrast) > 0.5 ||
+           abs(settings.aiSubjectTemp) > 0.5 || abs(settings.aiSubjectSat) > 0.5 {
+            var sub = result
+            if abs(settings.aiSubjectExposure) > 0.5 {
+                let f = CIFilter.exposureAdjust()
+                f.inputImage = sub
+                f.ev = Float(settings.aiSubjectExposure / 100.0) * 1.5
+                if let out = f.outputImage { sub = out }
+            }
+            if abs(settings.aiSubjectContrast) > 0.5 || abs(settings.aiSubjectSat) > 0.5 {
+                let f = CIFilter.colorControls()
+                f.inputImage = sub
+                f.contrast = max(0.5, min(1.5, 1.0 + Float(settings.aiSubjectContrast / 100.0) * 0.4))
+                f.saturation = max(0.0, min(2.0, 1.0 + Float(settings.aiSubjectSat / 100.0) * 0.7))
+                if let out = f.outputImage { sub = out }
+            }
+            if abs(settings.aiSubjectTemp) > 0.5 {
+                let f = CIFilter.temperatureAndTint()
+                f.inputImage = sub
+                f.neutral = CIVector(x: 6500, y: 0)
+                f.targetNeutral = CIVector(x: 6500 + CGFloat(settings.aiSubjectTemp * 28.0), y: 0)
+                if let out = f.outputImage { sub = out }
+            }
+            let blend = CIFilter.blendWithMask()
+            blend.inputImage = sub
+            blend.backgroundImage = result
+            blend.maskImage = subjectMask
+            if let out = blend.outputImage?.cropped(to: extent) { result = out }
         }
 
-        if abs(settings.temperature) > 0.1 || abs(settings.tint) > 0.1 {
-            let filter = CIFilter.temperatureAndTint()
-            filter.inputImage = current
-            filter.neutral = CIVector(x: 6500, y: 0)
-            filter.targetNeutral = CIVector(
-                x: 6500 + CGFloat(settings.temperature * 35.0),
-                y: CGFloat(settings.tint * 1.5)
-            )
-            if let out = filter.outputImage { current = out }
-        }
-
-        if abs(settings.contrast - 1.0) > 0.001 || abs(settings.saturation - 1.0) > 0.001 {
-            let filter = CIFilter.colorControls()
-            filter.inputImage = current
-            filter.contrast = Float(settings.contrast)
-            filter.saturation = Float(settings.saturation)
-            if let out = filter.outputImage { current = out }
-        }
-
-        if abs(settings.vibrance) > 0.001 {
-            let filter = CIFilter.vibrance()
-            filter.inputImage = current
-            filter.amount = Float(settings.vibrance)
-            if let out = filter.outputImage { current = out }
-        }
-
-        if abs(settings.highlights - 1.0) > 0.001 || abs(settings.shadows) > 0.001 {
-            let filter = CIFilter.highlightShadowAdjust()
-            filter.inputImage = current
-            filter.highlightAmount = Float(settings.highlights)
-            filter.shadowAmount = Float(settings.shadows)
-            if let out = filter.outputImage { current = out }
-        }
-
-        if let lut = lut, settings.lutIntensity > 0.01 {
-            let cube = CIFilter.colorCubeWithColorSpace()
-            cube.inputImage = current
-            cube.cubeDimension = Float(lut.dimension)
-            cube.cubeData = lut.data
-            cube.colorSpace = CGColorSpaceCreateDeviceRGB()
-            if let lutImage = cube.outputImage {
-                if settings.lutIntensity < 0.99 {
-                    let blend = CIFilter.dissolveTransition()
-                    blend.inputImage = current
-                    blend.targetImage = lutImage
-                    blend.time = Float(settings.lutIntensity)
-                    if let out = blend.outputImage { current = out }
-                } else {
-                    current = lutImage
-                }
+        // 2. Hậu cảnh / Nền (AI Background = inverted subject mask)
+        if abs(settings.aiBgExposure) > 0.5 || abs(settings.aiBgContrast) > 0.5 ||
+           abs(settings.aiBgTemp) > 0.5 || abs(settings.aiBgSat) > 0.5 {
+            var bg = result
+            if abs(settings.aiBgExposure) > 0.5 {
+                let f = CIFilter.exposureAdjust()
+                f.inputImage = bg
+                f.ev = Float(settings.aiBgExposure / 100.0) * 1.5
+                if let out = f.outputImage { bg = out }
+            }
+            if abs(settings.aiBgContrast) > 0.5 || abs(settings.aiBgSat) > 0.5 {
+                let f = CIFilter.colorControls()
+                f.inputImage = bg
+                f.contrast = max(0.5, min(1.5, 1.0 + Float(settings.aiBgContrast / 100.0) * 0.4))
+                f.saturation = max(0.0, min(2.0, 1.0 + Float(settings.aiBgSat / 100.0) * 0.7))
+                if let out = f.outputImage { bg = out }
+            }
+            if abs(settings.aiBgTemp) > 0.5 {
+                let f = CIFilter.temperatureAndTint()
+                f.inputImage = bg
+                f.neutral = CIVector(x: 6500, y: 0)
+                f.targetNeutral = CIVector(x: 6500 + CGFloat(settings.aiBgTemp * 28.0), y: 0)
+                if let out = f.outputImage { bg = out }
+            }
+            let inv = CIFilter.colorInvert()
+            inv.inputImage = subjectMask
+            if let bgMask = inv.outputImage?.cropped(to: extent) {
+                let blend = CIFilter.blendWithMask()
+                blend.inputImage = bg
+                blend.backgroundImage = result
+                blend.maskImage = bgMask
+                if let out = blend.outputImage?.cropped(to: extent) { result = out }
             }
         }
 
-        guard let cgImage = context.createCGImage(current, from: extent) else {
-            return image
+        return result
+    }
+
+    private func applyCropAndRotate(image: UIImage, quarters: Int, flipH: Bool, aspectIndex: Int) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        var ci = CIImage(cgImage: cg)
+
+        let q = ((quarters % 4) + 4) % 4
+        if q != 0 {
+            let angle = -CGFloat(q) * (.pi / 2.0)
+            ci = ci.transformed(by: CGAffineTransform(rotationAngle: angle))
+            ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
         }
-        return UIImage(cgImage: cgImage)
+        if flipH {
+            ci = ci.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
+            ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
+        }
+
+        var cropRect = ci.extent
+        let targetRatio: CGFloat?
+        switch aspectIndex {
+        case 1: targetRatio = 1.0
+        case 2: targetRatio = 4.0 / 5.0
+        case 3: targetRatio = 3.0 / 2.0
+        case 4: targetRatio = 16.0 / 9.0
+        default: targetRatio = nil
+        }
+
+        if let r = targetRatio {
+            let curRatio = cropRect.width / max(1.0, cropRect.height)
+            if curRatio > r {
+                let newW = cropRect.height * r
+                cropRect = CGRect(x: cropRect.midX - newW / 2, y: cropRect.minY, width: newW, height: cropRect.height)
+            } else {
+                let newH = cropRect.width / r
+                cropRect = CGRect(x: cropRect.minX, y: cropRect.midY - newH / 2, width: cropRect.width, height: newH)
+            }
+        }
+
+        guard let outCG = context.createCGImage(ci, from: cropRect.integral) else { return image }
+        return UIImage(cgImage: outCG)
     }
 
     private func applyAISubjectSkinRetouch(

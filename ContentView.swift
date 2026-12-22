@@ -13,6 +13,16 @@ enum EditorTab: String, CaseIterable {
     case batch = "Hàng loạt"
 }
 
+
+enum ColorSubTab: String, CaseIterable {
+    case basic = "Cơ bản"
+    case curve = "Đường cong"
+    case regional = "Theo vùng"
+    case detail = "Chi tiết"
+    case effects = "Hiệu ứng"
+    case crop = "Cắt · Xoay"
+}
+
 struct DocumentPickerView: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
 
@@ -70,6 +80,9 @@ struct ContentView: View {
     @State private var aiFaceDetected: Bool = false
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
+    @State private var selectedColorSubTab: ColorSubTab = .basic
+    @State private var regionalTargetIsSubject: Bool = true
+    @State private var isRunningAIAuto: Bool = false
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -431,28 +444,330 @@ struct ContentView: View {
     }
 
     private var adjustPanel: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                decimalSliderRow("Phơi sáng", value: $settings.exposure, range: -2...2)
-                decimalSliderRow("Tương phản", value: $settings.contrast, range: 0.5...1.5)
-                decimalSliderRow("Nhiệt độ màu", value: $settings.temperature, range: -100...100)
-                decimalSliderRow("Sắc thái (Tint)", value: $settings.tint, range: -100...100)
-                decimalSliderRow("Độ bão hòa", value: $settings.saturation, range: 0...2)
-                decimalSliderRow("Độ tươi (Vibrance)", value: $settings.vibrance, range: -1...1)
-                decimalSliderRow("Vùng sáng", value: $settings.highlights, range: 0...1)
-                decimalSliderRow("Vùng tối", value: $settings.shadows, range: -1...1)
-                Button("Đặt lại tất cả") {
-                    pushUndoSnapshot()
-                    settings = .default
-                    selectedPresetName = "Ảnh gốc"
-                    activeLUT = nil
+        VStack(spacing: 0) {
+            colorSubTabBar
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch selectedColorSubTab {
+                    case .basic: adjustBasicSection
+                    case .curve: adjustCurveSection
+                    case .regional: adjustRegionalAISection
+                    case .detail: adjustDetailSection
+                    case .effects: adjustEffectsSection
+                    case .crop: adjustCropSection
+                    }
                 }
-                .font(.footnote)
-                .foregroundStyle(.red)
-                .padding(.top, 4)
+                .padding(.horizontal)
+                .padding(.vertical, 10)
             }
-            .padding()
         }
+    }
+
+    private var colorSubTabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ColorSubTab.allCases, id: \.self) { sub in
+                    Button {
+                        selectedColorSubTab = sub
+                    } label: {
+                        Text(sub.rawValue)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                selectedColorSubTab == sub ? Color.orange : Color(white: 0.18),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selectedColorSubTab == sub ? Color.black : Color.white)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(Color(white: 0.11))
+    }
+
+    private var adjustBasicSection: some View {
+        VStack(spacing: 11) {
+            HStack {
+                Button {
+                    runAIAutoNormalize()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isRunningAIAuto {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(.orange)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.caption)
+                                .foregroundStyle(Color.orange)
+                        }
+                        Text("Tự động chuẩn hoá")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.65), lineWidth: 1)
+                    )
+                }
+                .disabled(currentOriginal == nil || isRunningAIAuto)
+
+                Spacer()
+
+                Button("Đặt lại bảng chỉnh") {
+                    pushUndoSnapshot()
+                    resetColorBasicOnly()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.orange)
+            }
+
+            HStack {
+                Text("Đen trắng")
+                    .font(.caption)
+                    .foregroundStyle(Color.white)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { settings.isBlackAndWhite },
+                    set: { val in
+                        pushUndoSnapshot()
+                        settings.isBlackAndWhite = val
+                    }
+                ))
+                .labelsHidden()
+                .tint(.orange)
+            }
+
+            adjustBasicSlidersGroup1
+            adjustBasicSlidersGroup2
+        }
+    }
+
+    private var adjustBasicSlidersGroup1: some View {
+        VStack(spacing: 10) {
+            intSliderRow("Nhiệt độ", value: $settings.temperature, range: -100...100)
+            intSliderRow("Tint", value: $settings.tint, range: -100...100)
+            intSliderRow("Phơi sáng", value: Binding(
+                get: { settings.exposure * 50.0 },
+                set: { settings.exposure = $0 / 50.0 }
+            ), range: -100...100)
+            intSliderRow("Tương phản", value: Binding(
+                get: { (settings.contrast - 1.0) * 200.0 },
+                set: { settings.contrast = 1.0 + ($0 / 200.0) }
+            ), range: -100...100)
+            intSliderRow("Vùng sáng", value: Binding(
+                get: { (settings.highlights - 1.0) * 100.0 },
+                set: { settings.highlights = max(0.0, min(1.0, 1.0 + ($0 / 100.0))) }
+            ), range: -100...0)
+            intSliderRow("Vùng tối", value: Binding(
+                get: { settings.shadows * 100.0 },
+                set: { settings.shadows = $0 / 100.0 }
+            ), range: -100...100)
+        }
+    }
+
+    private var adjustBasicSlidersGroup2: some View {
+        VStack(spacing: 10) {
+            intSliderRow("Điểm trắng", value: $settings.whites, range: -100...100)
+            intSliderRow("Điểm đen", value: $settings.blacks, range: -100...100)
+            intSliderRow("Texture", value: $settings.texture, range: -100...100)
+            intSliderRow("Clarity", value: $settings.clarity, range: -100...100)
+            intSliderRow("Khử mờ", value: $settings.dehaze, range: -100...100)
+            intSliderRow("Vibrance", value: Binding(
+                get: { settings.vibrance * 100.0 },
+                set: { settings.vibrance = $0 / 100.0 }
+            ), range: -100...100)
+            intSliderRow("Bão hoà", value: Binding(
+                get: { (settings.saturation - 1.0) * 100.0 },
+                set: { settings.saturation = max(0.0, min(2.0, 1.0 + ($0 / 100.0))) }
+            ), range: -100...100)
+        }
+    }
+
+    private var adjustCurveSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("ĐƯỜNG CONG ÁNH SÁNG")
+                    .font(.caption2.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button("Đặt lại") {
+                    pushUndoSnapshot()
+                    settings.curveHighlights = 0
+                    settings.curveMidtones = 0
+                    settings.curveShadows = 0
+                }
+                .font(.caption2)
+                .foregroundStyle(Color.orange)
+            }
+            intSliderRow("Vùng sáng (High)", value: $settings.curveHighlights, range: -100...100)
+            intSliderRow("Trung tính (Mid)", value: $settings.curveMidtones, range: -100...100)
+            intSliderRow("Vùng tối (Shadow)", value: $settings.curveShadows, range: -100...100)
+        }
+    }
+
+    private var adjustRegionalAISection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(aiSubjectDetected
+                     ? "AI đã tách Chủ thể & Hậu cảnh độc lập"
+                     : "Chọn ảnh có người để AI tách Chủ thể & Nền")
+                    .font(.caption2)
+                    .foregroundStyle(aiSubjectDetected ? Color.green : Color.secondary)
+                Spacer()
+                Button("Đặt lại") {
+                    pushUndoSnapshot()
+                    settings.aiSubjectExposure = 0
+                    settings.aiSubjectContrast = 0
+                    settings.aiSubjectTemp = 0
+                    settings.aiSubjectSat = 0
+                    settings.aiBgExposure = 0
+                    settings.aiBgContrast = 0
+                    settings.aiBgTemp = 0
+                    settings.aiBgSat = 0
+                }
+                .font(.caption2)
+                .foregroundStyle(Color.orange)
+            }
+
+            HStack(spacing: 0) {
+                Button {
+                    regionalTargetIsSubject = true
+                } label: {
+                    Text("Chủ thể (AI)")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(regionalTargetIsSubject ? Color.orange : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(regionalTargetIsSubject ? Color.black : Color.white)
+                }
+                Button {
+                    regionalTargetIsSubject = false
+                } label: {
+                    Text("Hậu cảnh / Nền (AI)")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(!regionalTargetIsSubject ? Color.orange : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(!regionalTargetIsSubject ? Color.black : Color.white)
+                }
+            }
+            .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 8))
+
+            if regionalTargetIsSubject {
+                intSliderRow("Phơi sáng chủ thể", value: $settings.aiSubjectExposure, range: -100...100)
+                intSliderRow("Tương phản chủ thể", value: $settings.aiSubjectContrast, range: -100...100)
+                intSliderRow("Nhiệt độ chủ thể", value: $settings.aiSubjectTemp, range: -100...100)
+                intSliderRow("Bão hoà chủ thể", value: $settings.aiSubjectSat, range: -100...100)
+            } else {
+                intSliderRow("Phơi sáng nền", value: $settings.aiBgExposure, range: -100...100)
+                intSliderRow("Tương phản nền", value: $settings.aiBgContrast, range: -100...100)
+                intSliderRow("Nhiệt độ nền", value: $settings.aiBgTemp, range: -100...100)
+                intSliderRow("Bão hoà nền", value: $settings.aiBgSat, range: -100...100)
+            }
+        }
+    }
+
+    private var adjustDetailSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            intSliderRow("Tăng độ nét", value: $settings.detailSharpen, range: 0...100)
+            intSliderRow("Khử nhiễu (ISO)", value: $settings.detailNoiseReduce, range: 0...100)
+        }
+    }
+
+    private var adjustEffectsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            intSliderRow("Tối góc (Vignette)", value: $settings.effectVignette, range: -100...100)
+            intSliderRow("Hạt phim (Grain)", value: $settings.effectGrain, range: 0...100)
+        }
+    }
+
+    private var adjustCropSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    pushUndoSnapshot()
+                    settings.rotationQuarters = (settings.rotationQuarters + 1) % 4
+                } label: {
+                    Label("Xoay 90°", systemImage: "rotate.right")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(Color.white)
+                }
+                Button {
+                    pushUndoSnapshot()
+                    settings.flipHorizontal.toggle()
+                } label: {
+                    Label("Lật ngang", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(settings.flipHorizontal ? Color.orange : Color(white: 0.18), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(settings.flipHorizontal ? Color.black : Color.white)
+                }
+            }
+
+            HStack(spacing: 8) {
+                cropRatioPill("Gốc", index: 0)
+                cropRatioPill("1:1", index: 1)
+                cropRatioPill("4:5", index: 2)
+                cropRatioPill("3:2", index: 3)
+                cropRatioPill("16:9", index: 4)
+            }
+        }
+    }
+
+    private func cropRatioPill(_ title: String, index: Int) -> some View {
+        Button {
+            pushUndoSnapshot()
+            settings.cropAspectIndex = index
+        } label: {
+            Text(title)
+                .font(.caption2.bold())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(settings.cropAspectIndex == index ? Color.orange : Color(white: 0.16), in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(settings.cropAspectIndex == index ? Color.black : Color.white)
+        }
+    }
+
+    private func runAIAutoNormalize() {
+        guard let original = currentOriginal else { return }
+        isRunningAIAuto = true
+        let currentSettings = settings
+        DispatchQueue.global(qos: .userInitiated).async {
+            let autoSettings = ImageProcessor.shared.computeAIAutoColor(for: original, baseSettings: currentSettings)
+            DispatchQueue.main.async {
+                self.pushUndoSnapshot()
+                self.settings = autoSettings
+                self.isRunningAIAuto = false
+            }
+        }
+    }
+
+    private func resetColorBasicOnly() {
+        settings.isBlackAndWhite = false
+        settings.exposure = 0.0
+        settings.contrast = 1.0
+        settings.saturation = 1.0
+        settings.vibrance = 0.0
+        settings.temperature = 0.0
+        settings.tint = 0.0
+        settings.highlights = 1.0
+        settings.shadows = 0.0
+        settings.whites = 0.0
+        settings.blacks = 0.0
+        settings.texture = 0.0
+        settings.clarity = 0.0
+        settings.dehaze = 0.0
     }
 
     private var skinPanel: some View {
