@@ -260,6 +260,80 @@ final class ImageProcessor {
         return (finalImage, subjectInfo)
     }
 
+
+    // Fast GPU-only render for Live View Monitor (skips Vision AI & body warp to keep high FPS)
+    func renderFastLiveView(image: UIImage, settings: ColorSettings, lut: CubeLUTData?) -> UIImage {
+        guard let baseCI = CIImage(image: image) else { return image }
+        let oriented = baseCI.oriented(forExifOrientation: exifOrientation(from: image.imageOrientation))
+        var current = oriented
+        let extent = oriented.extent
+
+        if abs(settings.exposure) > 0.001 {
+            let filter = CIFilter.exposureAdjust()
+            filter.inputImage = current
+            filter.ev = Float(settings.exposure)
+            if let out = filter.outputImage { current = out }
+        }
+
+        if abs(settings.temperature) > 0.1 || abs(settings.tint) > 0.1 {
+            let filter = CIFilter.temperatureAndTint()
+            filter.inputImage = current
+            filter.neutral = CIVector(x: 6500, y: 0)
+            filter.targetNeutral = CIVector(
+                x: 6500 + CGFloat(settings.temperature * 35.0),
+                y: CGFloat(settings.tint * 1.5)
+            )
+            if let out = filter.outputImage { current = out }
+        }
+
+        if abs(settings.contrast - 1.0) > 0.001 || abs(settings.saturation - 1.0) > 0.001 {
+            let filter = CIFilter.colorControls()
+            filter.inputImage = current
+            filter.contrast = Float(settings.contrast)
+            filter.saturation = Float(settings.saturation)
+            if let out = filter.outputImage { current = out }
+        }
+
+        if abs(settings.vibrance) > 0.001 {
+            let filter = CIFilter.vibrance()
+            filter.inputImage = current
+            filter.amount = Float(settings.vibrance)
+            if let out = filter.outputImage { current = out }
+        }
+
+        if abs(settings.highlights - 1.0) > 0.001 || abs(settings.shadows) > 0.001 {
+            let filter = CIFilter.highlightShadowAdjust()
+            filter.inputImage = current
+            filter.highlightAmount = Float(settings.highlights)
+            filter.shadowAmount = Float(settings.shadows)
+            if let out = filter.outputImage { current = out }
+        }
+
+        if let lut = lut, settings.lutIntensity > 0.01 {
+            let cube = CIFilter.colorCubeWithColorSpace()
+            cube.inputImage = current
+            cube.cubeDimension = Float(lut.dimension)
+            cube.cubeData = lut.data
+            cube.colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let lutImage = cube.outputImage {
+                if settings.lutIntensity < 0.99 {
+                    let blend = CIFilter.dissolveTransition()
+                    blend.inputImage = current
+                    blend.targetImage = lutImage
+                    blend.time = Float(settings.lutIntensity)
+                    if let out = blend.outputImage { current = out }
+                } else {
+                    current = lutImage
+                }
+            }
+        }
+
+        guard let cgImage = context.createCGImage(current, from: extent) else {
+            return image
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
     private func applyAISubjectSkinRetouch(
         base: CIImage,
         extent: CGRect,
