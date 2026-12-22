@@ -7,7 +7,7 @@ enum EditorTab: String, CaseIterable {
     case presets = "Preset"
     case adjust = "Chỉnh màu"
     case skin = "Màu da"
-    case body = "Chỉnh dáng"
+    case body = "Nắn dáng"
     case lut = "LUT / XMP"
     case camera = "Máy ảnh"
     case batch = "Hàng loạt"
@@ -21,6 +21,27 @@ enum ColorSubTab: String, CaseIterable {
     case detail = "Chi tiết"
     case effects = "Hiệu ứng"
     case crop = "Cắt · Xoay"
+}
+
+
+enum ManualBrushTool: String, CaseIterable {
+    case push = "Đẩy"
+    case pinch = "Thu"
+    case bloat = "Phồng"
+    case restore = "Trả lại"
+    case lock = "Khoá"
+    case unlock = "Mở khoá"
+
+    var iconName: String {
+        switch self {
+        case .push: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .pinch: return "arrow.down.forward.and.arrow.up.backward"
+        case .bloat: return "arrow.up.left.and.arrow.down.right"
+        case .restore: return "arrow.uturn.backward"
+        case .lock: return "lock"
+        case .unlock: return "lock.open"
+        }
+    }
 }
 
 struct DocumentPickerView: UIViewControllerRepresentable {
@@ -83,6 +104,11 @@ struct ContentView: View {
     @State private var selectedColorSubTab: ColorSubTab = .basic
     @State private var regionalTargetIsSubject: Bool = true
     @State private var isRunningAIAuto: Bool = false
+    @State private var activeBrushTool: ManualBrushTool? = nil
+    @State private var brushSize: Double = 6.0
+    @State private var brushStrength: Double = 50.0
+    @State private var lockedRegions: [CGPoint] = []
+    @State private var brushCursorPoint: CGPoint? = nil
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -156,6 +182,12 @@ struct ContentView: View {
             }
             .onChange(of: settings) { _ in
                 refreshPreview()
+            }
+            .onChange(of: selectedTab) { newTab in
+                if newTab != .body {
+                    activeBrushTool = nil
+                    brushCursorPoint = nil
+                }
             }
             .onChange(of: currentIndex) { _ in
                 resetZoom()
@@ -243,12 +275,118 @@ struct ContentView: View {
                             }
                     )
 
+                if selectedTab == .body, activeBrushTool != nil {
+                    liquifyTouchOverlay(image: display)
+                }
                 previewOverlays
             } else {
                 emptyCanvasView
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func liquifyTouchOverlay(image: UIImage) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                brushCursorPoint = value.location
+                            }
+                            .onEnded { value in
+                                brushCursorPoint = nil
+                                applyManualBrushTouch(
+                                    start: value.startLocation,
+                                    end: value.location,
+                                    in: geo.size,
+                                    imageSize: image.size
+                                )
+                            }
+                    )
+
+                if let pt = brushCursorPoint {
+                    Circle()
+                        .stroke(Color.orange, lineWidth: 1.5)
+                        .background(Circle().fill(Color.orange.opacity(0.15)))
+                        .frame(width: CGFloat(brushSize * 6.5), height: CGFloat(brushSize * 6.5))
+                        .position(pt)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    private func applyManualBrushTouch(start: CGPoint, end: CGPoint, in viewSize: CGSize, imageSize: CGSize) {
+        guard let tool = activeBrushTool, imageSize.width > 0, imageSize.height > 0 else { return }
+
+        // Compute the fitted image rectangle inside viewSize
+        let pad: CGFloat = 8
+        let availW = max(1, viewSize.width - pad * 2)
+        let availH = max(1, viewSize.height - pad * 2)
+        let imgAspect = imageSize.width / imageSize.height
+        let viewAspect = availW / availH
+
+        let fitW: CGFloat
+        let fitH: CGFloat
+        if imgAspect > viewAspect {
+            fitW = availW
+            fitH = availW / imgAspect
+        } else {
+            fitH = availH
+            fitW = availH * imgAspect
+        }
+        let originX = (viewSize.width - fitW) * 0.5
+        let originY = (viewSize.height - fitH) * 0.5
+
+        let nx = Double((start.x - originX) / fitW)
+        let nyTop = Double((start.y - originY) / fitH)
+        let ny = 1.0 - nyTop // CIImage origin is bottom-left
+        guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
+
+        let normRadius = max(0.02, min(0.22, brushSize * 0.011))
+        let normStrength = max(0.1, min(1.0, brushStrength / 100.0))
+
+        switch tool {
+        case .lock:
+            lockedRegions.append(CGPoint(x: nx, y: ny))
+        case .unlock:
+            lockedRegions.removeAll { hypot(Double($0.x) - nx, Double($0.y) - ny) < normRadius * 1.4 }
+        case .restore:
+            let beforeCount = settings.liquifyStrokes.count
+            let filtered = settings.liquifyStrokes.filter { hypot($0.x - nx, $0.y - ny) > normRadius * 1.4 }
+            if filtered.count != beforeCount {
+                pushUndoSnapshot()
+                settings.liquifyStrokes = filtered
+            }
+        case .push, .pinch, .bloat:
+            // Respect locked regions
+            if lockedRegions.contains(where: { hypot(Double($0.x) - nx, Double($0.y) - ny) < normRadius }) {
+                return
+            }
+            pushUndoSnapshot()
+            let dx = Double((end.x - start.x) / fitW)
+            let dy = -Double((end.y - start.y) / fitH)
+            let kind: Int
+            switch tool {
+            case .push: kind = 0
+            case .pinch: kind = 1
+            default: kind = 2
+            }
+            let stroke = LiquifyStroke(
+                kind: kind,
+                x: nx,
+                y: ny,
+                dx: max(-0.18, min(0.18, dx)),
+                dy: max(-0.18, min(0.18, dy)),
+                radius: normRadius,
+                strength: normStrength
+            )
+            settings.reshapeEnabled = true
+            settings.liquifyStrokes.append(stroke)
+        }
     }
 
     private var previewOverlays: some View {
@@ -326,7 +464,18 @@ struct ContentView: View {
 
                 Spacer()
 
-                if aiSubjectDetected {
+                if let tool = activeBrushTool {
+                    Button {
+                        activeBrushTool = nil
+                    } label: {
+                        Label("Cọ: \(tool.rawValue) (Tắt)", systemImage: "xmark.circle.fill")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.orange, in: Capsule())
+                            .foregroundStyle(Color.black)
+                    }
+                } else if aiSubjectDetected {
                     Label("AI Chủ thể", systemImage: "person.fill.checkmark")
                         .font(.caption2.bold())
                         .padding(.horizontal, 9)
@@ -894,32 +1043,193 @@ struct ContentView: View {
 
     private var bodyPanel: some View {
         ScrollView {
-            VStack(spacing: 12) {
-                decimalSliderRow("Kéo dài chân", value: $settings.legStretch, range: 0...1)
-                if settings.legStretch > 0.01 {
-                    decimalSliderRow("Vị trí đường kéo chân", value: $settings.legLinePosition, range: 0.40...0.78)
-                }
-                decimalSliderRow("Thon gọn toàn thân", value: $settings.bodySlim, range: 0...1)
-                decimalSliderRow("Thon eo", value: $settings.waistSlim, range: 0...1)
-                if settings.waistSlim > 0.01 {
-                    decimalSliderRow("Vị trí vùng eo", value: $settings.waistPosition, range: 0.30...0.70)
-                }
-                decimalSliderRow("Nhỏ mặt", value: $settings.faceSlim, range: 0...1)
-                Button("Đặt lại chỉnh dáng") {
-                    pushUndoSnapshot()
-                    settings.legStretch = 0
-                    settings.legLinePosition = 0.58
-                    settings.bodySlim = 0
-                    settings.waistSlim = 0
-                    settings.waistPosition = 0.48
-                    settings.faceSlim = 0
-                }
-                .font(.footnote)
-                .foregroundStyle(.red)
-                .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 12) {
+                reshapeHeaderSection
+                reshapeBodySlidersGroup1
+                reshapeBodySlidersGroup2
+                reshapeFaceSlidersGroup1
+                reshapeFaceSlidersGroup2
+                reshapeManualBrushSection
             }
             .padding()
         }
+    }
+
+    private var reshapeHeaderSection: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "figure.stand")
+                .font(.title3)
+                .foregroundStyle(Color.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Nắn dáng")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.white)
+                Text("Kéo thanh để AI tìm người, hoặc dùng cọ nắn tay")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { settings.reshapeEnabled },
+                set: { val in
+                    pushUndoSnapshot()
+                    settings.reshapeEnabled = val
+                }
+            ))
+            .labelsHidden()
+            .tint(.orange)
+        }
+    }
+
+    private var reshapeBodySlidersGroup1: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("DÁNG")
+                .font(.caption2.bold())
+                .foregroundStyle(Color.secondary)
+            intSliderRow("Thon gọn cả người", value: $settings.bodySlim, range: -100...100)
+            intSliderRow("Vai", value: $settings.bodyShoulder, range: -100...100)
+            intSliderRow("Ngực", value: $settings.bodyChest, range: -100...100)
+            intSliderRow("Eo", value: $settings.waistSlim, range: -100...100)
+            intSliderRow("Hông", value: $settings.bodyHips, range: -100...100)
+        }
+    }
+
+    private var reshapeBodySlidersGroup2: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            intSliderRow("Bắp tay", value: $settings.bodyArms, range: -100...100)
+            intSliderRow("Đùi", value: $settings.bodyThighs, range: -100...100)
+            intSliderRow("Bắp chân", value: $settings.bodyCalves, range: -100...100)
+            intSliderRow("Kéo dài chân", value: $settings.legStretch, range: -100...100)
+            intSliderRow("Thu nhỏ đầu", value: $settings.headShrink, range: -100...100)
+        }
+    }
+
+    private var reshapeFaceSlidersGroup1: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("MẶT")
+                .font(.caption2.bold())
+                .foregroundStyle(Color.secondary)
+                .padding(.top, 4)
+            intSliderRow("Thon mặt", value: $settings.faceSlim, range: -100...100)
+            intSliderRow("Hàm", value: $settings.faceJaw, range: -100...100)
+            intSliderRow("Cằm", value: $settings.faceChin, range: -100...100)
+            intSliderRow("Trán", value: $settings.faceForehead, range: -100...100)
+        }
+    }
+
+    private var reshapeFaceSlidersGroup2: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            intSliderRow("Mắt to", value: $settings.faceBigEyes, range: -100...100)
+            intSliderRow("Thon mũi", value: $settings.faceSlimNose, range: -100...100)
+            intSliderRow("Miệng", value: $settings.faceMouth, range: -100...100)
+            intSliderRow("Nụ cười", value: $settings.faceSmile, range: -100...100)
+            intSliderRow("Giữ nền", value: $settings.reshapePreserveBg, range: 0...100)
+        }
+    }
+
+    private var reshapeManualBrushSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("CỌ NẮN TAY")
+                .font(.caption2.bold())
+                .foregroundStyle(Color.secondary)
+                .padding(.top, 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ManualBrushTool.allCases, id: \.self) { tool in
+                        Button {
+                            if activeBrushTool == tool {
+                                activeBrushTool = nil
+                            } else {
+                                activeBrushTool = tool
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tool.iconName)
+                                    .font(.caption2)
+                                Text(tool.rawValue)
+                                    .font(.caption.weight(.medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                activeBrushTool == tool ? Color.orange : Color(white: 0.14),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(activeBrushTool == tool ? Color.orange : Color.white.opacity(0.45), lineWidth: 1)
+                            )
+                            .foregroundStyle(activeBrushTool == tool ? Color.black : Color.white)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Text("Cỡ cọ")
+                    .font(.caption)
+                    .frame(width: 115, alignment: .leading)
+                Slider(value: $brushSize, in: 1.0...20.0, step: 0.5)
+                    .tint(.orange)
+                Text(String(format: "%.1f", brushSize))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 38, alignment: .trailing)
+            }
+
+            intSliderRow("Lực", value: $brushStrength, range: 0...100)
+
+            HStack(spacing: 16) {
+                Button("Bỏ nét cọ") {
+                    if !settings.liquifyStrokes.isEmpty {
+                        pushUndoSnapshot()
+                        settings.liquifyStrokes.removeAll()
+                    }
+                    lockedRegions.removeAll()
+                }
+                .font(.footnote)
+                .foregroundStyle(settings.liquifyStrokes.isEmpty ? Color.secondary : Color.white)
+                .disabled(settings.liquifyStrokes.isEmpty && lockedRegions.isEmpty)
+
+                Button("Đặt lại nắn dáng") {
+                    pushUndoSnapshot()
+                    resetReshapeOnly()
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Color.orange)
+
+                Spacer()
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func resetReshapeOnly() {
+        settings.legStretch = 0
+        settings.legLinePosition = 0.58
+        settings.bodySlim = 0
+        settings.bodyShoulder = 0
+        settings.bodyChest = 0
+        settings.waistSlim = 0
+        settings.waistPosition = 0.48
+        settings.bodyHips = 0
+        settings.bodyArms = 0
+        settings.bodyThighs = 0
+        settings.bodyCalves = 0
+        settings.headShrink = 0
+        settings.faceSlim = 0
+        settings.faceJaw = 0
+        settings.faceChin = 0
+        settings.faceForehead = 0
+        settings.faceBigEyes = 0
+        settings.faceSlimNose = 0
+        settings.faceMouth = 0
+        settings.faceSmile = 0
+        settings.reshapePreserveBg = 40
+        settings.liquifyStrokes.removeAll()
+        lockedRegions.removeAll()
+        activeBrushTool = nil
     }
 
     private var lutPanel: some View {

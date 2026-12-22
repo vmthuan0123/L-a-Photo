@@ -8,6 +8,24 @@ struct SubjectAnalysisResult {
     let hasPerson: Bool
     let hasFace: Bool
     let personMask: CIImage?
+    let faceRect: CGRect?
+    let leftEye: CGPoint?
+    let rightEye: CGPoint?
+    let nose: CGPoint?
+    let mouth: CGPoint?
+    let joints: [String: CGPoint]
+
+    static let empty = SubjectAnalysisResult(
+        hasPerson: false,
+        hasFace: false,
+        personMask: nil,
+        faceRect: nil,
+        leftEye: nil,
+        rightEye: nil,
+        nose: nil,
+        mouth: nil,
+        joints: [:]
+    )
 }
 
 final class ImageProcessor {
@@ -82,28 +100,28 @@ final class ImageProcessor {
         cacheLock.unlock()
 
         guard let baseCI = CIImage(image: image) else {
-            return SubjectAnalysisResult(hasPerson: false, hasFace: false, personMask: nil)
+            return .empty
         }
         let oriented = baseCI.oriented(forExifOrientation: exifOrientation(from: image.imageOrientation))
+        let ext = oriented.extent
 
         let segRequest = VNGeneratePersonSegmentationRequest()
         segRequest.qualityLevel = .balanced
         segRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8
 
-        let faceRequest = VNDetectFaceRectanglesRequest()
+        let faceRequest = VNDetectFaceLandmarksRequest()
+        let poseRequest = VNDetectHumanBodyPoseRequest()
 
         let handler = VNImageRequestHandler(ciImage: oriented, options: [:])
         do {
-            try handler.perform([segRequest, faceRequest])
+            try handler.perform([segRequest, faceRequest, poseRequest])
         } catch {
-            let empty = SubjectAnalysisResult(hasPerson: false, hasFace: false, personMask: nil)
-            return empty
+            return .empty
         }
 
-        let hasFace = !(faceRequest.results?.isEmpty ?? true)
+        // 1. Person segmentation mask
         var scaledMask: CIImage? = nil
         var hasPerson = false
-
         if let obs = segRequest.results?.first {
             let rawMask = CIImage(cvPixelBuffer: obs.pixelBuffer)
             let areaMax = CIFilter(
@@ -118,23 +136,100 @@ final class ImageProcessor {
                 context.render(maxImg, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
                 if pixel[0] > 40 {
                     hasPerson = true
-                    let sx = oriented.extent.width / rawMask.extent.width
-                    let sy = oriented.extent.height / rawMask.extent.height
+                    let sx = ext.width / rawMask.extent.width
+                    let sy = ext.height / rawMask.extent.height
                     scaledMask = rawMask
                         .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-                        .cropped(to: oriented.extent)
+                        .cropped(to: ext)
                 }
             }
         }
 
-        let result = SubjectAnalysisResult(hasPerson: hasPerson || hasFace, hasFace: hasFace, personMask: scaledMask)
+        // 2. Face landmarks (in CIImage pixel coordinates)
+        var faceRect: CGRect? = nil
+        var leftEye: CGPoint? = nil
+        var rightEye: CGPoint? = nil
+        var nose: CGPoint? = nil
+        var mouth: CGPoint? = nil
+        var hasFace = false
+
+        if let faceObs = faceRequest.results?.first {
+            hasFace = true
+            let bb = faceObs.boundingBox
+            let rect = CGRect(
+                x: ext.minX + bb.origin.x * ext.width,
+                y: ext.minY + bb.origin.y * ext.height,
+                width: bb.size.width * ext.width,
+                height: bb.size.height * ext.height
+            )
+            faceRect = rect
+
+            func avgPoint(_ region: VNFaceLandmarkRegion2D?) -> CGPoint? {
+                guard let pts = region?.normalizedPoints, !pts.isEmpty else { return nil }
+                var sx: CGFloat = 0
+                var sy: CGFloat = 0
+                for p in pts {
+                    sx += p.x
+                    sy += p.y
+                }
+                let n = CGFloat(pts.count)
+                return CGPoint(
+                    x: rect.minX + (sx / n) * rect.width,
+                    y: rect.minY + (sy / n) * rect.height
+                )
+            }
+
+            leftEye = avgPoint(faceObs.landmarks?.leftEye)
+            rightEye = avgPoint(faceObs.landmarks?.rightEye)
+            nose = avgPoint(faceObs.landmarks?.nose)
+            mouth = avgPoint(faceObs.landmarks?.outerLips)
+        }
+
+        // 3. Human Body Pose joints (in CIImage pixel coordinates)
+        var joints: [String: CGPoint] = [:]
+        if let poseObs = poseRequest.results?.first,
+           let allPts = try? poseObs.recognizedPoints(.all) {
+            let mapKeys: [(VNHumanBodyPoseObservation.JointName, String)] = [
+                (.neck, "neck"),
+                (.leftShoulder, "leftShoulder"),
+                (.rightShoulder, "rightShoulder"),
+                (.leftElbow, "leftElbow"),
+                (.rightElbow, "rightElbow"),
+                (.root, "root"),
+                (.leftHip, "leftHip"),
+                (.rightHip, "rightHip"),
+                (.leftKnee, "leftKnee"),
+                (.rightKnee, "rightKnee"),
+                (.leftAnkle, "leftAnkle"),
+                (.rightAnkle, "rightAnkle")
+            ]
+            for (jointKey, name) in mapKeys {
+                if let p = allPts[jointKey], p.confidence > 0.2 {
+                    joints[name] = CGPoint(
+                        x: ext.minX + p.location.x * ext.width,
+                        y: ext.minY + p.location.y * ext.height
+                    )
+                }
+            }
+        }
+
+        let result = SubjectAnalysisResult(
+            hasPerson: hasPerson || hasFace || !joints.isEmpty,
+            hasFace: hasFace,
+            personMask: scaledMask,
+            faceRect: faceRect,
+            leftEye: leftEye,
+            rightEye: rightEye,
+            nose: nose,
+            mouth: mouth,
+            joints: joints
+        )
         cacheLock.lock()
         cachedMaskKey = key
         cachedAnalysis = result
         cacheLock.unlock()
         return result
     }
-
 
     // MARK: - AI Tự động chuẩn hóa (Histogram + Gray-World WB + Vision Chủ thể)
     func computeAIAutoColor(for image: UIImage, baseSettings: ColorSettings) -> ColorSettings {
@@ -275,7 +370,7 @@ final class ImageProcessor {
 
     func render(image: UIImage, settings: ColorSettings, lut: CubeLUTData?) -> (UIImage, SubjectAnalysisResult) {
         guard let baseCI = CIImage(image: image) else {
-            return (image, SubjectAnalysisResult(hasPerson: false, hasFace: false, personMask: nil))
+            return (image, .empty)
         }
         let oriented = baseCI.oriented(forExifOrientation: exifOrientation(from: image.imageOrientation))
         var current = oriented
@@ -445,29 +540,14 @@ final class ImageProcessor {
             )
         }
 
-        // MARK: - 4. Chỉnh dáng (Thon eo, Nhỏ mặt)
-        if settings.waistSlim > 0.01 {
-            let bump = CIFilter.bumpDistortion()
-            bump.inputImage = current.clampedToExtent()
-            let ciY = extent.minY + extent.height * CGFloat(1.0 - settings.waistPosition)
-            bump.center = CGPoint(x: extent.midX, y: ciY)
-            bump.radius = Float(min(extent.width, extent.height) * 0.36)
-            bump.scale = Float(-settings.waistSlim * 0.28)
-            if let out = bump.outputImage?.cropped(to: extent) {
-                current = out
-            }
-        }
-
-        if settings.faceSlim > 0.01 {
-            let pinch = CIFilter.bumpDistortion()
-            pinch.inputImage = current.clampedToExtent()
-            let ciY = extent.minY + extent.height * 0.74
-            pinch.center = CGPoint(x: extent.midX, y: ciY)
-            pinch.radius = Float(min(extent.width, extent.height) * 0.24)
-            pinch.scale = Float(-settings.faceSlim * 0.22)
-            if let out = pinch.outputImage?.cropped(to: extent) {
-                current = out
-            }
+        // MARK: - 4. Nắn dáng AI (Dáng + Mặt + Cọ nắn tay + Giữ nền)
+        if settings.hasAnyReshapeAdjustment {
+            current = applyAIBodyAndFaceReshape(
+                base: current,
+                extent: extent,
+                subject: subjectInfo,
+                settings: settings
+            )
         }
 
         // MARK: - 4b. Chi tiết (Nét, Khử nhiễu) & Hiệu ứng (Vignette, Hạt phim)
@@ -520,11 +600,11 @@ final class ImageProcessor {
         }
         var finalImage = UIImage(cgImage: cgImage)
 
-        if settings.bodySlim > 0.01 || settings.legStretch > 0.01 {
+        if settings.reshapeEnabled && (abs(settings.bodySlim) > 0.5 || abs(settings.legStretch) > 0.5) {
             finalImage = applyGeometricBodyReshape(
                 image: finalImage,
-                bodySlim: settings.bodySlim,
-                legStretch: settings.legStretch,
+                bodySlim: settings.bodySlim / 100.0,
+                legStretch: settings.legStretch / 100.0,
                 legLinePosition: settings.legLinePosition
             )
         }
@@ -826,6 +906,257 @@ final class ImageProcessor {
             return masterMix.outputImage ?? maskedOut
         }
         return maskedOut
+    }
+
+
+    private func applyBump(
+        to image: CIImage,
+        extent: CGRect,
+        center: CGPoint,
+        radius: CGFloat,
+        scale: Float
+    ) -> CIImage {
+        guard abs(scale) > 0.004, radius > 4 else { return image }
+        let bump = CIFilter.bumpDistortion()
+        bump.inputImage = image.clampedToExtent()
+        bump.center = center
+        bump.radius = Float(radius)
+        bump.scale = max(-0.75, min(0.75, scale))
+        return bump.outputImage?.cropped(to: extent) ?? image
+    }
+
+    private func applyAIBodyAndFaceReshape(
+        base: CIImage,
+        extent: CGRect,
+        subject: SubjectAnalysisResult,
+        settings: ColorSettings
+    ) -> CIImage {
+        var warped = base
+        let minDim = min(extent.width, extent.height)
+        let j = subject.joints
+
+        // --- A. NẮN DÁNG AI (dùng khớp xương Vision, có fallback thông minh) ---
+        // 1. Vai (Shoulders)
+        if abs(settings.bodyShoulder) > 0.5 {
+            let s = Float(-settings.bodyShoulder / 100.0) * 0.28
+            let r = minDim * 0.16
+            let lSh = j["leftShoulder"] ?? CGPoint(x: extent.minX + extent.width * 0.36, y: extent.minY + extent.height * 0.68)
+            let rSh = j["rightShoulder"] ?? CGPoint(x: extent.minX + extent.width * 0.64, y: extent.minY + extent.height * 0.68)
+            warped = applyBump(to: warped, extent: extent, center: lSh, radius: r, scale: s)
+            warped = applyBump(to: warped, extent: extent, center: rSh, radius: r, scale: s)
+        }
+
+        // 2. Ngực (Chest: positive = đầy đặn hơn, negative = thu gọn)
+        if abs(settings.bodyChest) > 0.5 {
+            let s = Float(settings.bodyChest / 100.0) * 0.26
+            let chestCenter: CGPoint
+            if let lSh = j["leftShoulder"], let rSh = j["rightShoulder"], let root = j["root"] {
+                let midSh = CGPoint(x: (lSh.x + rSh.x) * 0.5, y: (lSh.y + rSh.y) * 0.5)
+                chestCenter = CGPoint(x: midSh.x, y: midSh.y * 0.72 + root.y * 0.28)
+            } else {
+                chestCenter = CGPoint(x: extent.midX, y: extent.minY + extent.height * 0.60)
+            }
+            warped = applyBump(to: warped, extent: extent, center: chestCenter, radius: minDim * 0.20, scale: s)
+        }
+
+        // 3. Eo (Waist: positive = thon eo)
+        if abs(settings.waistSlim) > 0.5 {
+            let s = Float(-settings.waistSlim / 100.0) * 0.34
+            let waistCenter: CGPoint
+            if let root = j["root"], let neck = j["neck"] {
+                waistCenter = CGPoint(x: root.x, y: root.y * 0.72 + neck.y * 0.28)
+            } else {
+                waistCenter = CGPoint(x: extent.midX, y: extent.minY + extent.height * CGFloat(1.0 - settings.waistPosition))
+            }
+            warped = applyBump(to: warped, extent: extent, center: waistCenter, radius: minDim * 0.28, scale: s)
+        }
+
+        // 4. Hông (Hips: positive = nở hông / đường cong, negative = thu hông)
+        if abs(settings.bodyHips) > 0.5 {
+            let s = Float(settings.bodyHips / 100.0) * 0.26
+            let r = minDim * 0.20
+            let lHip = j["leftHip"] ?? CGPoint(x: extent.minX + extent.width * 0.40, y: extent.minY + extent.height * 0.44)
+            let rHip = j["rightHip"] ?? CGPoint(x: extent.minX + extent.width * 0.60, y: extent.minY + extent.height * 0.44)
+            warped = applyBump(to: warped, extent: extent, center: lHip, radius: r, scale: s)
+            warped = applyBump(to: warped, extent: extent, center: rHip, radius: r, scale: s)
+        }
+
+        // 5. Bắp tay (Arms: positive = thon bắp tay)
+        if abs(settings.bodyArms) > 0.5 {
+            let s = Float(-settings.bodyArms / 100.0) * 0.28
+            let r = minDim * 0.13
+            if let lSh = j["leftShoulder"], let lEl = j["leftElbow"] {
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: (lSh.x + lEl.x) * 0.5, y: (lSh.y + lEl.y) * 0.5), radius: r, scale: s)
+            }
+            if let rSh = j["rightShoulder"], let rEl = j["rightElbow"] {
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: (rSh.x + rEl.x) * 0.5, y: (rSh.y + rEl.y) * 0.5), radius: r, scale: s)
+            }
+        }
+
+        // 6. Đùi (Thighs: positive = thon đùi)
+        if abs(settings.bodyThighs) > 0.5 {
+            let s = Float(-settings.bodyThighs / 100.0) * 0.28
+            let r = minDim * 0.17
+            let lThigh: CGPoint
+            let rThigh: CGPoint
+            if let lh = j["leftHip"], let lk = j["leftKnee"] {
+                lThigh = CGPoint(x: (lh.x + lk.x) * 0.5, y: (lh.y + lk.y) * 0.5)
+            } else {
+                lThigh = CGPoint(x: extent.minX + extent.width * 0.42, y: extent.minY + extent.height * 0.32)
+            }
+            if let rh = j["rightHip"], let rk = j["rightKnee"] {
+                rThigh = CGPoint(x: (rh.x + rk.x) * 0.5, y: (rh.y + rk.y) * 0.5)
+            } else {
+                rThigh = CGPoint(x: extent.minX + extent.width * 0.58, y: extent.minY + extent.height * 0.32)
+            }
+            warped = applyBump(to: warped, extent: extent, center: lThigh, radius: r, scale: s)
+            warped = applyBump(to: warped, extent: extent, center: rThigh, radius: r, scale: s)
+        }
+
+        // 7. Bắp chân (Calves: positive = thon bắp chân)
+        if abs(settings.bodyCalves) > 0.5 {
+            let s = Float(-settings.bodyCalves / 100.0) * 0.26
+            let r = minDim * 0.14
+            if let lk = j["leftKnee"], let la = j["leftAnkle"] {
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: (lk.x + la.x) * 0.5, y: (lk.y + la.y) * 0.5), radius: r, scale: s)
+            }
+            if let rk = j["rightKnee"], let ra = j["rightAnkle"] {
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: (rk.x + ra.x) * 0.5, y: (rk.y + ra.y) * 0.5), radius: r, scale: s)
+            }
+        }
+
+        // 8. Thu nhỏ đầu (Head Shrink)
+        if abs(settings.headShrink) > 0.5 {
+            let headCenter: CGPoint
+            let headRadius: CGFloat
+            if let fr = subject.faceRect {
+                headCenter = CGPoint(x: fr.midX, y: fr.midY + fr.height * 0.12)
+                headRadius = max(fr.width, fr.height) * 1.05
+            } else {
+                headCenter = CGPoint(x: extent.midX, y: extent.minY + extent.height * 0.80)
+                headRadius = minDim * 0.22
+            }
+            warped = applyBump(to: warped, extent: extent, center: headCenter, radius: headRadius, scale: Float(-settings.headShrink / 100.0) * 0.22)
+        }
+
+        // --- B. NẮN MẶT AI (dùng Vision Face Landmarks chính xác từng vùng) ---
+        if let fr = subject.faceRect {
+            let fw = fr.width
+            let fh = fr.height
+
+            // Thon mặt
+            if abs(settings.faceSlim) > 0.5 {
+                let s = Float(-settings.faceSlim / 100.0) * 0.26
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.minX + fw * 0.15, y: fr.minY + fh * 0.42), radius: fw * 0.52, scale: s)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.maxX - fw * 0.15, y: fr.minY + fh * 0.42), radius: fw * 0.52, scale: s)
+            }
+
+            // Hàm (Jaw)
+            if abs(settings.faceJaw) > 0.5 {
+                let s = Float(-settings.faceJaw / 100.0) * 0.28
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.minX + fw * 0.22, y: fr.minY + fh * 0.20), radius: fw * 0.42, scale: s)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.maxX - fw * 0.22, y: fr.minY + fh * 0.20), radius: fw * 0.42, scale: s)
+            }
+
+            // Cằm (Chin)
+            if abs(settings.faceChin) > 0.5 {
+                let s = Float(settings.faceChin / 100.0) * 0.24
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.midX, y: fr.minY + fh * 0.08), radius: fw * 0.36, scale: s)
+            }
+
+            // Trán (Forehead)
+            if abs(settings.faceForehead) > 0.5 {
+                let s = Float(-settings.faceForehead / 100.0) * 0.24
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: fr.midX, y: fr.maxY - fh * 0.08), radius: fw * 0.55, scale: s)
+            }
+
+            // Mắt to (Big Eyes)
+            if abs(settings.faceBigEyes) > 0.5 {
+                let s = Float(settings.faceBigEyes / 100.0) * 0.34
+                let r = fw * 0.24
+                let lEye = subject.leftEye ?? CGPoint(x: fr.minX + fw * 0.32, y: fr.minY + fh * 0.62)
+                let rEye = subject.rightEye ?? CGPoint(x: fr.minX + fw * 0.68, y: fr.minY + fh * 0.62)
+                warped = applyBump(to: warped, extent: extent, center: lEye, radius: r, scale: s)
+                warped = applyBump(to: warped, extent: extent, center: rEye, radius: r, scale: s)
+            }
+
+            // Thon mũi (Slim Nose)
+            if abs(settings.faceSlimNose) > 0.5 {
+                let s = Float(-settings.faceSlimNose / 100.0) * 0.30
+                let nosePt = subject.nose ?? CGPoint(x: fr.midX, y: fr.minY + fh * 0.46)
+                warped = applyBump(to: warped, extent: extent, center: nosePt, radius: fw * 0.24, scale: s)
+            }
+
+            // Miệng (Mouth size)
+            if abs(settings.faceMouth) > 0.5 {
+                let s = Float(settings.faceMouth / 100.0) * 0.28
+                let mouthPt = subject.mouth ?? CGPoint(x: fr.midX, y: fr.minY + fh * 0.26)
+                warped = applyBump(to: warped, extent: extent, center: mouthPt, radius: fw * 0.28, scale: s)
+            }
+
+            // Nụ cười (Smile: subtly lifts corners of mouth)
+            if abs(settings.faceSmile) > 0.5 {
+                let s = Float(settings.faceSmile / 100.0) * 0.25
+                let mPt = subject.mouth ?? CGPoint(x: fr.midX, y: fr.minY + fh * 0.26)
+                let offset = fw * 0.16
+                let r = fw * 0.18
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: mPt.x - offset, y: mPt.y + fh * 0.05), radius: r, scale: s)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: mPt.x + offset, y: mPt.y + fh * 0.05), radius: r, scale: s)
+            }
+        }
+
+        // --- C. CỌ NẮN TAY THỦ CÔNG (Liquify Strokes) ---
+        for stroke in settings.liquifyStrokes {
+            let cx = extent.minX + CGFloat(stroke.x) * extent.width
+            let cy = extent.minY + CGFloat(stroke.y) * extent.height
+            let r = max(12.0, minDim * CGFloat(stroke.radius))
+            let str = Float(stroke.strength)
+
+            switch stroke.kind {
+            case 0: // Đẩy (Push along drag vector via paired pinch -> bloat)
+                let tx = cx + CGFloat(stroke.dx) * extent.width
+                let ty = cy + CGFloat(stroke.dy) * extent.height
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: -str * 0.30)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: tx, y: ty), radius: r, scale: str * 0.30)
+            case 1: // Thu (Pinch)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: -str * 0.38)
+            default: // Phồng (Bloat)
+                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: str * 0.38)
+            }
+        }
+
+        // --- D. GIỮ NỀN AI (Background Preservation using dilated Vision Person Mask) ---
+        let preserveRatio = Float(max(0.0, min(1.0, settings.reshapePreserveBg / 100.0)))
+        if preserveRatio > 0.02, let personMask = subject.personMask {
+            // Dilate person mask slightly so reshaped body contour stays inside the subject mask while background walls stay straight
+            let dilate = CIFilter.morphologyMaximum()
+            dilate.inputImage = personMask.clampedToExtent()
+            dilate.radius = Float(max(6.0, minDim * 0.025))
+            let expanded = dilate.outputImage?.cropped(to: extent) ?? personMask
+
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = expanded.clampedToExtent()
+            blur.radius = Float(max(4.0, minDim * 0.015))
+            let softMask = blur.outputImage?.cropped(to: extent) ?? expanded
+
+            let protected = CIFilter.blendWithMask()
+            protected.inputImage = warped
+            protected.backgroundImage = base
+            protected.maskImage = softMask
+
+            if let maskedResult = protected.outputImage?.cropped(to: extent) {
+                if preserveRatio >= 0.98 {
+                    return maskedResult
+                }
+                let mix = CIFilter.dissolveTransition()
+                mix.inputImage = warped
+                mix.targetImage = maskedResult
+                mix.time = preserveRatio
+                return mix.outputImage ?? maskedResult
+            }
+        }
+
+        return warped
     }
 
     private func applyGeometricBodyReshape(

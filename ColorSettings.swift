@@ -1,31 +1,41 @@
 import Foundation
 
+struct LiquifyStroke: Equatable, Codable {
+    var kind: Int          // 0 = push, 1 = pinch, 2 = bloat
+    var x: Double          // normalized 0...1 (left to right)
+    var y: Double          // normalized 0...1 (bottom to top, CIImage coords)
+    var dx: Double         // normalized push delta X
+    var dy: Double         // normalized push delta Y
+    var radius: Double     // normalized radius (e.g. 0.06)
+    var strength: Double   // 0.0 ... 1.0
+}
+
 struct ColorSettings: Equatable, Codable {
-    // Chỉnh màu cơ bản (giữ tương thích 100% với .xmp & preset cũ)
-    var exposure: Double = 0.0        // -2.0 ... 2.0
-    var contrast: Double = 1.0        // 0.5 ... 1.5
-    var saturation: Double = 1.0      // 0.0 ... 2.0
-    var vibrance: Double = 0.0        // -1.0 ... 1.0
-    var temperature: Double = 0.0     // -100 ... 100
-    var tint: Double = 0.0            // -100 ... 100
-    var highlights: Double = 1.0      // 0.0 ... 1.0 (tương thích XMP cũ)
-    var shadows: Double = 0.0         // -1.0 ... 1.0
-    var lutIntensity: Double = 1.0    // 0.0 ... 1.0
+    // Chỉnh màu cơ bản (tương thích 100% với .xmp & preset cũ)
+    var exposure: Double = 0.0
+    var contrast: Double = 1.0
+    var saturation: Double = 1.0
+    var vibrance: Double = 0.0
+    var temperature: Double = 0.0
+    var tint: Double = 0.0
+    var highlights: Double = 1.0
+    var shadows: Double = 0.0
+    var lutIntensity: Double = 1.0
 
-    // Chỉnh màu nâng cao (theo AutoColor: -100 ... 100)
+    // Chỉnh màu nâng cao (-100 ... 100)
     var isBlackAndWhite: Bool = false
-    var whites: Double = 0.0          // -100 ... 100 (Điểm trắng)
-    var blacks: Double = 0.0          // -100 ... 100 (Điểm đen)
-    var texture: Double = 0.0         // -100 ... 100 (Texture)
-    var clarity: Double = 0.0         // -100 ... 100 (Clarity)
-    var dehaze: Double = 0.0          // -100 ... 100 (Khử mờ)
+    var whites: Double = 0.0
+    var blacks: Double = 0.0
+    var texture: Double = 0.0
+    var clarity: Double = 0.0
+    var dehaze: Double = 0.0
 
-    // Đường cong (Tone Curve: -100 ... 100)
+    // Đường cong (-100 ... 100)
     var curveHighlights: Double = 0.0
     var curveMidtones: Double = 0.0
     var curveShadows: Double = 0.0
 
-    // Theo vùng AI (Chủ thể vs Hậu cảnh: -100 ... 100)
+    // Theo vùng AI (-100 ... 100)
     var aiSubjectExposure: Double = 0.0
     var aiSubjectContrast: Double = 0.0
     var aiSubjectTemp: Double = 0.0
@@ -35,18 +45,18 @@ struct ColorSettings: Equatable, Codable {
     var aiBgTemp: Double = 0.0
     var aiBgSat: Double = 0.0
 
-    // Chi tiết & Hiệu ứng (0 ... 100 hoặc -100 ... 100)
-    var detailSharpen: Double = 0.0      // 0 ... 100
-    var detailNoiseReduce: Double = 0.0  // 0 ... 100
-    var effectVignette: Double = 0.0     // -100 ... 100
-    var effectGrain: Double = 0.0        // 0 ... 100
+    // Chi tiết & Hiệu ứng
+    var detailSharpen: Double = 0.0
+    var detailNoiseReduce: Double = 0.0
+    var effectVignette: Double = 0.0
+    var effectGrain: Double = 0.0
 
     // Cắt & Xoay
-    var rotationQuarters: Int = 0        // 0, 1, 2, 3 (x90 độ)
+    var rotationQuarters: Int = 0
     var flipHorizontal: Bool = false
-    var cropAspectIndex: Int = 0         // 0: Gốc, 1: 1:1, 2: 4:5, 3: 3:2, 4: 16:9
+    var cropAspectIndex: Int = 0
 
-    // AI Màu da (dải số theo AutoColor: 0...100 hoặc -100...100)
+    // AI Màu da
     var skinAutoEnabled: Bool = true
     var skinMasterLevel: Double = 70.0
     var skinSmooth: Double = 0.0
@@ -59,7 +69,7 @@ struct ColorSettings: Equatable, Codable {
     var skinDarkCircles: Double = 0.0
     var skinContrast: Double = 0.0
 
-    // Làm mịn 3 dải tần số (Frequency Separation)
+    // Làm mịn 3 dải tần số
     var skinFineDetail: Double = 0.0
     var skinMidBand: Double = 0.0
     var skinCoarseBand: Double = 0.0
@@ -67,13 +77,34 @@ struct ColorSettings: Equatable, Codable {
     var skinHighlights: Double = 0.0
     var skinMaskFeather: Double = 50.0
 
-    // Chỉnh dáng
+    // Nắn dáng AI + Mặt + Cọ nắn tay (-100 ... 100)
+    var reshapeEnabled: Bool = true
     var legStretch: Double = 0.0
     var legLinePosition: Double = 0.58
     var bodySlim: Double = 0.0
+    var bodyShoulder: Double = 0.0
+    var bodyChest: Double = 0.0
     var waistSlim: Double = 0.0
     var waistPosition: Double = 0.48
+    var bodyHips: Double = 0.0
+    var bodyArms: Double = 0.0
+    var bodyThighs: Double = 0.0
+    var bodyCalves: Double = 0.0
+    var headShrink: Double = 0.0
+
+    // Nắn mặt AI (-100 ... 100)
     var faceSlim: Double = 0.0
+    var faceJaw: Double = 0.0
+    var faceChin: Double = 0.0
+    var faceForehead: Double = 0.0
+    var faceBigEyes: Double = 0.0
+    var faceSlimNose: Double = 0.0
+    var faceMouth: Double = 0.0
+    var faceSmile: Double = 0.0
+    var reshapePreserveBg: Double = 40.0
+
+    // Cọ nắn tay (Liquify thủ công)
+    var liquifyStrokes: [LiquifyStroke] = []
 
     static let `default` = ColorSettings()
 
@@ -104,6 +135,30 @@ struct ColorSettings: Equatable, Codable {
             abs(skinCoarseBand) > 0.5 ||
             abs(skinShadows) > 0.5 ||
             abs(skinHighlights) > 0.5
+        )
+    }
+
+    var hasAnyReshapeAdjustment: Bool {
+        reshapeEnabled && (
+            abs(bodySlim) > 0.5 ||
+            abs(bodyShoulder) > 0.5 ||
+            abs(bodyChest) > 0.5 ||
+            abs(waistSlim) > 0.5 ||
+            abs(bodyHips) > 0.5 ||
+            abs(bodyArms) > 0.5 ||
+            abs(bodyThighs) > 0.5 ||
+            abs(bodyCalves) > 0.5 ||
+            abs(legStretch) > 0.5 ||
+            abs(headShrink) > 0.5 ||
+            abs(faceSlim) > 0.5 ||
+            abs(faceJaw) > 0.5 ||
+            abs(faceChin) > 0.5 ||
+            abs(faceForehead) > 0.5 ||
+            abs(faceBigEyes) > 0.5 ||
+            abs(faceSlimNose) > 0.5 ||
+            abs(faceMouth) > 0.5 ||
+            abs(faceSmile) > 0.5 ||
+            !liquifyStrokes.isEmpty
         )
     }
 
@@ -158,12 +213,29 @@ struct ColorSettings: Equatable, Codable {
         skinShadows: Double = 0.0,
         skinHighlights: Double = 0.0,
         skinMaskFeather: Double = 50.0,
+        reshapeEnabled: Bool = true,
         legStretch: Double = 0.0,
         legLinePosition: Double = 0.58,
         bodySlim: Double = 0.0,
+        bodyShoulder: Double = 0.0,
+        bodyChest: Double = 0.0,
         waistSlim: Double = 0.0,
         waistPosition: Double = 0.48,
-        faceSlim: Double = 0.0
+        bodyHips: Double = 0.0,
+        bodyArms: Double = 0.0,
+        bodyThighs: Double = 0.0,
+        bodyCalves: Double = 0.0,
+        headShrink: Double = 0.0,
+        faceSlim: Double = 0.0,
+        faceJaw: Double = 0.0,
+        faceChin: Double = 0.0,
+        faceForehead: Double = 0.0,
+        faceBigEyes: Double = 0.0,
+        faceSlimNose: Double = 0.0,
+        faceMouth: Double = 0.0,
+        faceSmile: Double = 0.0,
+        reshapePreserveBg: Double = 40.0,
+        liquifyStrokes: [LiquifyStroke] = []
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -215,12 +287,29 @@ struct ColorSettings: Equatable, Codable {
         self.skinShadows = skinShadows
         self.skinHighlights = skinHighlights
         self.skinMaskFeather = skinMaskFeather
+        self.reshapeEnabled = reshapeEnabled
         self.legStretch = legStretch
         self.legLinePosition = legLinePosition
         self.bodySlim = bodySlim
+        self.bodyShoulder = bodyShoulder
+        self.bodyChest = bodyChest
         self.waistSlim = waistSlim
         self.waistPosition = waistPosition
+        self.bodyHips = bodyHips
+        self.bodyArms = bodyArms
+        self.bodyThighs = bodyThighs
+        self.bodyCalves = bodyCalves
+        self.headShrink = headShrink
         self.faceSlim = faceSlim
+        self.faceJaw = faceJaw
+        self.faceChin = faceChin
+        self.faceForehead = faceForehead
+        self.faceBigEyes = faceBigEyes
+        self.faceSlimNose = faceSlimNose
+        self.faceMouth = faceMouth
+        self.faceSmile = faceSmile
+        self.reshapePreserveBg = reshapePreserveBg
+        self.liquifyStrokes = liquifyStrokes
     }
 
     enum CodingKeys: String, CodingKey {
@@ -234,7 +323,10 @@ struct ColorSettings: Equatable, Codable {
         case skinAutoEnabled, skinMasterLevel, skinSmooth, skinToneShift, skinEvenness, skinBrighten
         case skinSaturation, skinGlow, skinReduceShine, skinDarkCircles, skinContrast
         case skinFineDetail, skinMidBand, skinCoarseBand, skinShadows, skinHighlights, skinMaskFeather
-        case legStretch, legLinePosition, bodySlim, waistSlim, waistPosition, faceSlim
+        case reshapeEnabled, legStretch, legLinePosition, bodySlim, bodyShoulder, bodyChest
+        case waistSlim, waistPosition, bodyHips, bodyArms, bodyThighs, bodyCalves, headShrink
+        case faceSlim, faceJaw, faceChin, faceForehead, faceBigEyes, faceSlimNose, faceMouth, faceSmile
+        case reshapePreserveBg, liquifyStrokes
     }
 
     init(from decoder: Decoder) throws {
@@ -296,12 +388,30 @@ struct ColorSettings: Equatable, Codable {
         skinHighlights = try c.decodeIfPresent(Double.self, forKey: .skinHighlights) ?? 0.0
         skinMaskFeather = try c.decodeIfPresent(Double.self, forKey: .skinMaskFeather) ?? 50.0
 
+        reshapeEnabled = try c.decodeIfPresent(Bool.self, forKey: .reshapeEnabled) ?? true
         legStretch = try c.decodeIfPresent(Double.self, forKey: .legStretch) ?? 0.0
         legLinePosition = try c.decodeIfPresent(Double.self, forKey: .legLinePosition) ?? 0.58
         bodySlim = try c.decodeIfPresent(Double.self, forKey: .bodySlim) ?? 0.0
+        bodyShoulder = try c.decodeIfPresent(Double.self, forKey: .bodyShoulder) ?? 0.0
+        bodyChest = try c.decodeIfPresent(Double.self, forKey: .bodyChest) ?? 0.0
         waistSlim = try c.decodeIfPresent(Double.self, forKey: .waistSlim) ?? 0.0
         waistPosition = try c.decodeIfPresent(Double.self, forKey: .waistPosition) ?? 0.48
+        bodyHips = try c.decodeIfPresent(Double.self, forKey: .bodyHips) ?? 0.0
+        bodyArms = try c.decodeIfPresent(Double.self, forKey: .bodyArms) ?? 0.0
+        bodyThighs = try c.decodeIfPresent(Double.self, forKey: .bodyThighs) ?? 0.0
+        bodyCalves = try c.decodeIfPresent(Double.self, forKey: .bodyCalves) ?? 0.0
+        headShrink = try c.decodeIfPresent(Double.self, forKey: .headShrink) ?? 0.0
+
         faceSlim = try c.decodeIfPresent(Double.self, forKey: .faceSlim) ?? 0.0
+        faceJaw = try c.decodeIfPresent(Double.self, forKey: .faceJaw) ?? 0.0
+        faceChin = try c.decodeIfPresent(Double.self, forKey: .faceChin) ?? 0.0
+        faceForehead = try c.decodeIfPresent(Double.self, forKey: .faceForehead) ?? 0.0
+        faceBigEyes = try c.decodeIfPresent(Double.self, forKey: .faceBigEyes) ?? 0.0
+        faceSlimNose = try c.decodeIfPresent(Double.self, forKey: .faceSlimNose) ?? 0.0
+        faceMouth = try c.decodeIfPresent(Double.self, forKey: .faceMouth) ?? 0.0
+        faceSmile = try c.decodeIfPresent(Double.self, forKey: .faceSmile) ?? 0.0
+        reshapePreserveBg = try c.decodeIfPresent(Double.self, forKey: .reshapePreserveBg) ?? 40.0
+        liquifyStrokes = try c.decodeIfPresent([LiquifyStroke].self, forKey: .liquifyStrokes) ?? []
     }
 }
 
