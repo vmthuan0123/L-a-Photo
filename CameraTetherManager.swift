@@ -14,13 +14,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
     @Published var autoApplyPreset: Bool = true
     @Published var autoSaveToPhotos: Bool = false
 
-    // Live View Monitor (USB PTP)
-    @Published var isLiveViewActive: Bool = false
-    @Published var liveViewFrame: UIImage?
-    @Published var liveViewFPS: Int = 0
-    @Published var liveViewStatus: String = "Chưa bật Live View"
-
-
     var onNewPhotoCaptured: ((UIImage, String) -> Void)?
 
     private var deviceBrowser: ICDeviceBrowser?
@@ -34,16 +27,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
     private var isPollingBusy: Bool = false
     private var pollTimer: Timer?
     private let ciContext = CIContext()
-
-    // Live View internal state
-    private var liveViewStopRequested: Bool = false
-    private var liveViewBusy: Bool = false
-    private var liveViewHandle: UInt32 = 0x80000001
-    private var liveViewProbeStage: Int = 0
-    private var ptpOutDataUseContainer: Bool = false
-    private var liveViewFrameCounter: Int = 0
-    private var liveViewFPSTimestamp: Date = Date()
-
 
     func startScanning() {
         stopScanning()
@@ -59,8 +42,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
     }
 
     func stopScanning() {
-        liveViewStopRequested = true
-        liveViewBusy = false
         pollTimer?.invalidate()
         pollTimer = nil
         if let camera = activeCamera {
@@ -80,8 +61,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
             self.isScanning = false
             self.isConnected = false
             self.connectedCameraName = nil
-            self.isLiveViewActive = false
-            self.liveViewFPS = 0
         }
     }
 
@@ -105,296 +84,6 @@ final class CameraTetherManager: NSObject, ObservableObject {
         pollPTPObjects(forceLatest: true)
     }
 
-
-    // MARK: - Fujifilm X-T2 USB PTP Live View Monitor
-
-    func startLiveView() {
-        guard let camera = activeCamera, isConnected else {
-            DispatchQueue.main.async {
-                self.liveViewStatus = "Hãy cắm cáp USB kết nối Fujifilm X-T2 trước."
-            }
-            return
-        }
-        if isLiveViewActive { return }
-
-        liveViewStopRequested = false
-        liveViewBusy = false
-        liveViewHandle = 0x80000001
-        liveViewProbeStage = 0
-        liveViewFrameCounter = 0
-        liveViewFPSTimestamp = Date()
-
-        DispatchQueue.main.async {
-            self.isLiveViewActive = true
-            self.liveViewFPS = 0
-            self.liveViewStatus = "Đang xin quyền điều khiển USB (0xD207)..."
-            self.debugLog = "LV: Set 0xD207=2 (USB Priority)..."
-        }
-
-        // Step 1: Switch Fujifilm X-T2 PriorityMode (0xD207) to Host/USB (2)
-        sendPTPSetPropUInt16(camera: camera, propCode: 0xD207, value: 0x0002) { [weak self] codeD207 in
-            guard let self = self, !self.liveViewStopRequested else { return }
-            DispatchQueue.main.async {
-                self.debugLog = String(format: "0xD207=2 -> 0x%04X | bật 0xD168...", codeD207)
-            }
-            // Step 2: Set LiveView size (0xD174=2) & enable VideoOut/LiveView (0xD168=1)
-            self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD174, value: 0x0002) { _ in
-                guard !self.liveViewStopRequested else { return }
-                self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD168, value: 0x0001) { codeD168 in
-                    guard !self.liveViewStopRequested else { return }
-                    DispatchQueue.main.async {
-                        self.debugLog = String(format: "D207:0x%04X D168:0x%04X", codeD207, codeD168)
-                    }
-                    // Give X-T2 250ms to spin up liveview buffer 0x80000001
-                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.25) {
-                        self.fetchNextLiveViewFrame(camera: camera)
-                    }
-                }
-            }
-        }
-    }
-
-    func stopLiveView() {
-        liveViewStopRequested = true
-        liveViewBusy = false
-        if let camera = activeCamera, isConnected {
-            // Turn off LiveView (0xD168=0) and ALWAYS restore PriorityModeCamera (0xD207=1) so body buttons unlock!
-            sendPTPSetPropUInt16(camera: camera, propCode: 0xD168, value: 0x0000) { [weak self] _ in
-                self?.sendPTPSetPropUInt16(camera: camera, propCode: 0xD207, value: 0x0001) { _ in }
-            }
-        }
-        DispatchQueue.main.async {
-            self.isLiveViewActive = false
-            self.liveViewFPS = 0
-            self.liveViewStatus = "Đã tắt Live View (đã trả nút về thân máy X-T2)."
-            self.debugLog = "LV: Đã dừng • Trả 0xD207=1"
-        }
-    }
-
-    func triggerRemoteShutter() {
-        guard let camera = activeCamera, isConnected else { return }
-        let wasLive = isLiveViewActive
-        if wasLive {
-            liveViewStopRequested = true
-        }
-        DispatchQueue.main.async {
-            self.liveViewStatus = "Đang lấy nét & bấm chụp X-T2..."
-            self.debugLog = "Shoot: 0xD207=2 -> 0xD208 -> 0x100E"
-        }
-
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (wasLive ? 0.15 : 0.0)) { [weak self] in
-            guard let self = self else { return }
-            // Step 1: Ensure Host Priority (0xD207 = 2)
-            self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD207, value: 0x0002) { _ in
-                // Step 2: Set Fujifilm ReleaseGesture (0xD208) = ReleaseShoot (0x0100)
-                self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD208, value: 0x0100) { codeD208 in
-                    // Step 3: Trigger InitiateCapture (0x100E)
-                    let cmd = self.makePTPCommand(opcode: 0x100E, params: [0x0, 0x0], mode: self.ptpCommandMode)
-                    camera.requestSendPTPCommand(cmd, outData: nil) { [weak self] _, response, error in
-                        guard let self = self else { return }
-                        let code = self.parsePTPResponseCode(response)
-                        // Release shutter button state (0xD208 = 0x0004 ReleaseNS1Off)
-                        self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD208, value: 0x0004) { _ in }
-
-                        DispatchQueue.main.async {
-                            if error == nil && code == 0x2001 {
-                                self.liveViewStatus = "Đã chụp! Đang kéo ảnh về..."
-                                self.debugLog = String(format: "Shoot OK (D208:0x%04X)", codeD208)
-                            } else {
-                                self.liveViewStatus = String(format: "Chụp trả mã 0x%04X (D208:0x%04X)", code, codeD208)
-                                self.debugLog = String(format: "Shoot err 0x%04X / D208:0x%04X", code, codeD208)
-                            }
-                        }
-
-                        // Pull captured photo after brief write delay, then restore LiveView or Camera priority
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                            self.pollPTPObjects(forceLatest: false)
-                            if wasLive {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                    self.startLiveView()
-                                }
-                            } else {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                    self.sendPTPSetPropUInt16(camera: camera, propCode: 0xD207, value: 0x0001) { _ in }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func makePTPDataContainer(opcode: UInt16, txID: UInt32, payload: Data) -> Data {
-        var container = Data()
-        var len = UInt32(12 + payload.count).littleEndian
-        var type = UInt16(0x0002).littleEndian
-        var op = opcode.littleEndian
-        var tx = txID.littleEndian
-        container.append(Data(bytes: &len, count: 4))
-        container.append(Data(bytes: &type, count: 2))
-        container.append(Data(bytes: &op, count: 2))
-        container.append(Data(bytes: &tx, count: 4))
-        container.append(payload)
-        return container
-    }
-
-    private func sendPTPSetPropUInt16(
-        camera: ICCameraDevice,
-        propCode: UInt32,
-        value: UInt16,
-        allowRetryFormat: Bool = true,
-        completion: @escaping (UInt16) -> Void
-    ) {
-        let cmd = makePTPCommand(opcode: 0x1016, params: [propCode], mode: ptpCommandMode)
-        let currentTx = ptpTxID
-        var leVal = value.littleEndian
-        let rawPayload = Data(bytes: &leVal, count: 2)
-        let outData = ptpOutDataUseContainer
-            ? makePTPDataContainer(opcode: 0x1016, txID: currentTx, payload: rawPayload)
-            : rawPayload
-
-        camera.requestSendPTPCommand(cmd, outData: outData) { [weak self] _, response, error in
-            guard let self = self else { completion(0); return }
-            let code = self.parsePTPResponseCode(response)
-            // If sending SetDevicePropValue failed, auto-toggle outData container wrapping once!
-            if allowRetryFormat && (error != nil || (code != 0x2001 && code != 0x200A && code != 0x200F)) {
-                self.ptpOutDataUseContainer.toggle()
-                self.sendPTPSetPropUInt16(
-                    camera: camera,
-                    propCode: propCode,
-                    value: value,
-                    allowRetryFormat: false,
-                    completion: completion
-                )
-                return
-            }
-            completion(code)
-        }
-    }
-
-    private func fetchNextLiveViewFrame(camera: ICCameraDevice) {
-        guard !liveViewStopRequested, isConnected, activeCamera == camera else {
-            liveViewBusy = false
-            return
-        }
-        guard !liveViewBusy else { return }
-        liveViewBusy = true
-
-        let handle = liveViewHandle
-        let getCmd = makePTPCommand(opcode: 0x1009, params: [handle], mode: ptpCommandMode)
-        camera.requestSendPTPCommand(getCmd, outData: nil) { [weak self] inData, response, error in
-            guard let self = self else { return }
-            self.liveViewBusy = false
-
-            guard !self.liveViewStopRequested else { return }
-
-            let respCode = self.parsePTPResponseCode(response)
-            let payload = self.stripPTPDataContainerIfNeeded(inData, expectedOpcode: 0x1009)
-
-            if error == nil, respCode == 0x2001, payload.count > 1000, let frame = self.decodeImage(from: payload) {
-                self.liveViewFrameCounter += 1
-                let now = Date()
-                let elapsed = now.timeIntervalSince(self.liveViewFPSTimestamp)
-                var updatedFPS: Int? = nil
-                if elapsed >= 1.0 {
-                    updatedFPS = max(1, Int(Double(self.liveViewFrameCounter) / elapsed))
-                    self.liveViewFrameCounter = 0
-                    self.liveViewFPSTimestamp = now
-                }
-
-                DispatchQueue.main.async {
-                    self.liveViewFrame = frame
-                    if let fps = updatedFPS {
-                        self.liveViewFPS = fps
-                        self.liveViewStatus = "Live View đang chạy (\(fps) FPS)"
-                        self.debugLog = String(format: "LV OK #0x%08X • %d KB • %d FPS", handle, payload.count / 1024, fps)
-                    }
-                }
-
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                    self?.fetchNextLiveViewFrame(camera: camera)
-                }
-                return
-            }
-
-            self.advanceLiveViewProbe(camera: camera, lastRespCode: respCode, lastLen: payload.count)
-        }
-    }
-
-    private func advanceLiveViewProbe(camera: ICCameraDevice, lastRespCode: UInt16, lastLen: Int) {
-        liveViewProbeStage += 1
-        DispatchQueue.main.async {
-            self.debugLog = String(format: "LV probe #%d (0x%04X, %dB, wrap:%d)", self.liveViewProbeStage, lastRespCode, lastLen, self.ptpOutDataUseContainer ? 1 : 0)
-        }
-
-        switch liveViewProbeStage {
-        case 1:
-            // Re-assert Host Priority (0xD207 = 2) and LiveViewImageQuality (0xD173 = 1)
-            sendPTPSetPropUInt16(camera: camera, propCode: 0xD207, value: 0x0002) { [weak self] c1 in
-                self?.sendPTPSetPropUInt16(camera: camera, propCode: 0xD173, value: 0x0001) { _ in
-                    DispatchQueue.main.async {
-                        self?.debugLog = String(format: "Probe1 D207=0x%04X wrap=%d", c1, (self?.ptpOutDataUseContainer ?? false) ? 1 : 0)
-                    }
-                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.15) {
-                        self?.fetchNextLiveViewFrame(camera: camera)
-                    }
-                }
-            }
-        case 2:
-            // Try GetObjectInfo(0x80000001) first (required by some Fuji firmwares before GetObject)
-            let infoCmd = makePTPCommand(opcode: 0x1008, params: [0x80000001], mode: ptpCommandMode)
-            camera.requestSendPTPCommand(infoCmd, outData: nil) { [weak self] _, resp, _ in
-                let rc = self?.parsePTPResponseCode(resp) ?? 0
-                DispatchQueue.main.async {
-                    self?.debugLog = String(format: "Probe2 Info 0x80000001 -> 0x%04X", rc)
-                }
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.12) {
-                    self?.fetchNextLiveViewFrame(camera: camera)
-                }
-            }
-        case 3:
-            // Try enabling Fujifilm 0xD1B3 = 1 (LiveViewMode) and 0xD21C = 0
-            sendPTPSetPropUInt16(camera: camera, propCode: 0xD1B3, value: 0x0001) { [weak self] c1 in
-                self?.sendPTPSetPropUInt16(camera: camera, propCode: 0xD21C, value: 0x0000) { c2 in
-                    DispatchQueue.main.async {
-                        self?.debugLog = String(format: "Probe3 D1B3:0x%04X D21C:0x%04X", c1, c2)
-                    }
-                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.15) {
-                        self?.fetchNextLiveViewFrame(camera: camera)
-                    }
-                }
-            }
-        case 4:
-            // Query GetObjectHandles on Live storage (0x10000002)
-            let handlesCmd = makePTPCommand(opcode: 0x1007, params: [0x10000002, 0x0, 0x0], mode: ptpCommandMode)
-            camera.requestSendPTPCommand(handlesCmd, outData: nil) { [weak self] inData, resp, _ in
-                guard let self = self else { return }
-                let rc = self.parsePTPResponseCode(resp)
-                let handles = self.parseUInt32Array(inData)
-                if let firstLive = handles.first {
-                    self.liveViewHandle = firstLive
-                }
-                DispatchQueue.main.async {
-                    self.debugLog = String(format: "Probe4 LiveStore 0x%04X cnt=%d", rc, handles.count)
-                }
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.15) {
-                    self.fetchNextLiveViewFrame(camera: camera)
-                }
-            }
-        default:
-            if liveViewProbeStage >= 8 {
-                DispatchQueue.main.async {
-                    self.liveViewStatus = String(format: "X-T2 trả mã 0x%04X (chưa mở luồng Live View).", lastRespCode)
-                }
-                liveViewProbeStage = 1
-            }
-            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.fetchNextLiveViewFrame(camera: camera)
-            }
-        }
-    }
-
     // MARK: - Polling for Fujifilm X-T2 USB PTP
 
     private func startPolling() {
@@ -407,7 +96,7 @@ final class CameraTetherManager: NSObject, ObservableObject {
     }
 
     private func pollTick() {
-        guard let camera = activeCamera, isConnected, !isLiveViewActive else { return }
+        guard let camera = activeCamera, isConnected else { return }
 
         if isCatalogReady, let files = camera.mediaFiles?.compactMap({ $0 as? ICCameraFile }) {
             let newFiles = files.filter { file in

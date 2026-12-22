@@ -77,12 +77,6 @@ struct ContentView: View {
     @State private var lastPanOffset: CGSize = .zero
 
     @State private var showDocumentPicker = false
-    @State private var applyPresetToLiveView = true
-    @State private var showLiveViewGrid = true
-    @State private var mirrorLiveView = false
-    @State private var showFullscreenMonitor = false
-    @State private var renderedLiveViewFrame: UIImage?
-
     @State private var statusMessage: String?
     @State private var isExporting = false
 
@@ -159,12 +153,6 @@ struct ContentView: View {
                     handlePickedURL(url)
                 }
             }
-            .fullScreenCover(isPresented: $showFullscreenMonitor) {
-                fullscreenMonitorView
-            }
-            .onChange(of: tetherManager.liveViewFrame) { newFrame in
-                updateLiveViewDisplay(newFrame)
-            }
             .alert("Thông báo", isPresented: Binding(
                 get: { statusMessage != nil },
                 set: { if !$0 { statusMessage = nil } }
@@ -179,9 +167,7 @@ struct ContentView: View {
     private var previewCanvas: some View {
         ZStack {
             Color(white: 0.08)
-            if tetherManager.isLiveViewActive {
-                liveViewCanvasContent
-            } else if let display = (isShowingOriginal ? currentOriginal : (previewImage ?? currentOriginal)) {
+            if let display = (isShowingOriginal ? currentOriginal : (previewImage ?? currentOriginal)) {
                 Image(uiImage: display)
                     .resizable()
                     .scaledToFit()
@@ -250,226 +236,6 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var liveViewCanvasContent: some View {
-        ZStack {
-            if let lvImage = (applyPresetToLiveView ? (renderedLiveViewFrame ?? tetherManager.liveViewFrame) : tetherManager.liveViewFrame) {
-                Image(uiImage: lvImage)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(x: mirrorLiveView ? -zoomScale : zoomScale, y: zoomScale)
-                    .offset(panOffset)
-                    .clipped()
-                    .overlay {
-                        if showLiveViewGrid {
-                            ruleOfThirdsGrid
-                        }
-                    }
-            } else {
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .tint(.orange)
-                    Text(tetherManager.liveViewStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
-                }
-            }
-
-            VStack {
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 8, height: 8)
-                        Text(tetherManager.liveViewFPS > 0 ? "LIVE • \(tetherManager.liveViewFPS) FPS" : "LIVE VIEW")
-                            .font(.caption2.bold())
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-
-                    Spacer()
-
-                    Button {
-                        showFullscreenMonitor = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.bold())
-                            .padding(8)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .foregroundStyle(.white)
-                    }
-                }
-                .padding(12)
-
-                Spacer()
-
-                HStack(spacing: 12) {
-                    Button {
-                        tetherManager.stopLiveView()
-                    } label: {
-                        Label("Tắt Live", systemImage: "stop.circle.fill")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.red.opacity(0.85), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        tetherManager.triggerRemoteShutter()
-                    } label: {
-                        Image(systemName: "camera.shutter.button.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.white)
-                            .padding(6)
-                            .background(Color.orange, in: Circle())
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 10)
-            }
-        }
-    }
-
-    private var ruleOfThirdsGrid: some View {
-        GeometryReader { geo in
-            Path { path in
-                let w = geo.size.width
-                let h = geo.size.height
-                path.move(to: CGPoint(x: w / 3, y: 0))
-                path.addLine(to: CGPoint(x: w / 3, y: h))
-                path.move(to: CGPoint(x: 2 * w / 3, y: 0))
-                path.addLine(to: CGPoint(x: 2 * w / 3, y: h))
-                path.move(to: CGPoint(x: 0, y: h / 3))
-                path.addLine(to: CGPoint(x: w, y: h / 3))
-                path.move(to: CGPoint(x: 0, y: 2 * h / 3))
-                path.addLine(to: CGPoint(x: w, y: 2 * h / 3))
-            }
-            .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
-        }
-        .allowsHitTesting(false)
-    }
-
-    private var fullscreenMonitorView: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let lvImage = (applyPresetToLiveView ? (renderedLiveViewFrame ?? tetherManager.liveViewFrame) : tetherManager.liveViewFrame) {
-                Image(uiImage: lvImage)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(x: mirrorLiveView ? -1 : 1, y: 1)
-                    .overlay {
-                        if showLiveViewGrid {
-                            ruleOfThirdsGrid
-                        }
-                    }
-                    .ignoresSafeArea()
-            } else {
-                VStack(spacing: 12) {
-                    ProgressView().tint(.orange)
-                    Text(tetherManager.liveViewStatus)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack {
-                HStack {
-                    HStack(spacing: 6) {
-                        Circle().fill(Color.red).frame(width: 8, height: 8)
-                        Text(tetherManager.liveViewFPS > 0 ? "X-T2 MONITOR • \(tetherManager.liveViewFPS) FPS" : "X-T2 MONITOR")
-                            .font(.caption.bold())
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-
-                    Spacer()
-
-                    Button {
-                        showFullscreenMonitor = false
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.white)
-                    }
-                }
-                .padding()
-
-                Spacer()
-
-                HStack(spacing: 16) {
-                    Button {
-                        showLiveViewGrid.toggle()
-                    } label: {
-                        Image(systemName: "grid")
-                            .padding(10)
-                            .background(showLiveViewGrid ? Color.orange : Color(white: 0.2), in: Circle())
-                            .foregroundStyle(showLiveViewGrid ? Color.black : Color.white)
-                    }
-
-                    Button {
-                        mirrorLiveView.toggle()
-                    } label: {
-                        Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                            .padding(10)
-                            .background(mirrorLiveView ? Color.orange : Color(white: 0.2), in: Circle())
-                            .foregroundStyle(mirrorLiveView ? Color.black : Color.white)
-                    }
-
-                    Button {
-                        applyPresetToLiveView.toggle()
-                    } label: {
-                        Text(applyPresetToLiveView ? "LUT ON" : "GỐC")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(applyPresetToLiveView ? Color.orange : Color(white: 0.2), in: Capsule())
-                            .foregroundStyle(applyPresetToLiveView ? Color.black : Color.white)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        tetherManager.triggerRemoteShutter()
-                    } label: {
-                        Image(systemName: "camera.shutter.button.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.white)
-                            .padding(8)
-                            .background(Color.orange, in: Circle())
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 20)
-            }
-        }
-        .statusBarHidden(true)
-    }
-
-    private func updateLiveViewDisplay(_ frame: UIImage?) {
-        guard let frame = frame else {
-            renderedLiveViewFrame = nil
-            return
-        }
-        if !applyPresetToLiveView {
-            renderedLiveViewFrame = frame
-            return
-        }
-        let currentSettings = settings
-        let currentLUT = activeLUT
-        DispatchQueue.global(qos: .userInteractive).async {
-            let fast = ImageProcessor.shared.renderFastLiveView(image: frame, settings: currentSettings, lut: currentLUT)
-            DispatchQueue.main.async {
-                self.renderedLiveViewFrame = fast
-            }
-        }
     }
 
     private var previewOverlays: some View {
@@ -927,53 +693,6 @@ struct ContentView: View {
                             .foregroundStyle(.black)
                     }
                     .disabled(!tetherManager.isConnected)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        if tetherManager.isLiveViewActive {
-                            tetherManager.stopLiveView()
-                        } else {
-                            tetherManager.startLiveView()
-                        }
-                    } label: {
-                        Label(
-                            tetherManager.isLiveViewActive ? "Tắt Monitor Live View" : "Bật Monitor Live View",
-                            systemImage: tetherManager.isLiveViewActive ? "video.slash.fill" : "video.fill"
-                        )
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(tetherManager.isLiveViewActive ? Color.red : Color.green, in: RoundedRectangle(cornerRadius: 10))
-                        .foregroundStyle(.white)
-                    }
-                    .disabled(!tetherManager.isConnected)
-
-                    if tetherManager.isLiveViewActive {
-                        Button {
-                            showFullscreenMonitor = true
-                        } label: {
-                            Label("Toàn màn", systemImage: "arrow.up.left.and.arrow.down.right")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-
-                Toggle("Áp màu Preset/LUT lên Live View", isOn: $applyPresetToLiveView)
-                    .font(.footnote)
-                    .tint(.orange)
-
-                HStack(spacing: 12) {
-                    Toggle("Lưới 1/3", isOn: $showLiveViewGrid)
-                        .font(.footnote)
-                        .tint(.orange)
-                    Toggle("Lật gương", isOn: $mirrorLiveView)
-                        .font(.footnote)
-                        .tint(.orange)
                 }
 
                 if tetherManager.receivedCount > 0 {
