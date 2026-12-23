@@ -158,19 +158,9 @@ struct SubjectAnalysisResult {
     )
 }
 
-private struct WarpGridParams {
-    var gridW: UInt32
-    var gridH: UInt32
-    var imgW: UInt32
-    var imgH: UInt32
-}
-
 final class ImageProcessor {
     static let shared = ImageProcessor()
     private let context: CIContext
-    private let mtlDevice: MTLDevice?
-    private let mtlCommandQueue: MTLCommandQueue?
-    private let warpPipeline: MTLComputePipelineState?
     private let defaultSkinCubeData: Data
     private let skinCubeDim: Int = 16
 
@@ -179,76 +169,14 @@ final class ImageProcessor {
     private var cachedAnalysis: SubjectAnalysisResult?
     private let cacheLock = NSLock()
 
-    private static let warpMetalSource = """
-    #include <metal_stdlib>
-    using namespace metal;
-
-    struct WarpGridParams {
-        uint gridW;
-        uint gridH;
-        uint imgW;
-        uint imgH;
-    };
-
-    kernel void warp2DGrid(
-        texture2d<float, access::sample> inTex [[texture(0)]],
-        texture2d<float, access::write> outTex [[texture(1)]],
-        device const float2* dispGrid [[buffer(0)]],
-        constant WarpGridParams& params [[buffer(1)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= params.imgW || gid.y >= params.imgH) { return; }
-
-        float u = (float(gid.x) + 0.5f) / float(params.imgW);
-        float v = (float(gid.y) + 0.5f) / float(params.imgH);
-
-        float gx = clamp(u * float(params.gridW) - 0.5f, 0.0f, float(params.gridW - 1u));
-        float gy = clamp(v * float(params.gridH) - 0.5f, 0.0f, float(params.gridH - 1u));
-
-        uint x0 = uint(floor(gx));
-        uint y0 = uint(floor(gy));
-        uint x1 = min(x0 + 1u, params.gridW - 1u);
-        uint y1 = min(y0 + 1u, params.gridH - 1u);
-
-        float fx = gx - float(x0);
-        float fy = gy - float(y0);
-
-        float2 d00 = dispGrid[y0 * params.gridW + x0];
-        float2 d10 = dispGrid[y0 * params.gridW + x1];
-        float2 d01 = dispGrid[y1 * params.gridW + x0];
-        float2 d11 = dispGrid[y1 * params.gridW + x1];
-
-        float2 d0 = mix(d00, d10, fx);
-        float2 d1 = mix(d01, d11, fx);
-        float2 disp = mix(d0, d1, fy);
-
-        float2 srcUV = clamp(float2(u + disp.x, v + disp.y), float2(0.0f), float2(1.0f));
-        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float4 col = inTex.sample(s, srcUV);
-        outTex.write(col, gid);
-    }
-    """
-
     private init() {
         let options: [CIContextOption: Any] = [
             .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedSRGB) as Any,
             .cacheIntermediates: false
         ]
         if let device = MTLCreateSystemDefaultDevice() {
-            self.mtlDevice = device
-            self.mtlCommandQueue = device.makeCommandQueue()
             self.context = CIContext(mtlDevice: device, options: options)
-            if let library = try? device.makeLibrary(source: Self.warpMetalSource, options: nil),
-               let fn = library.makeFunction(name: "warp2DGrid"),
-               let pipeline = try? device.makeComputePipelineState(function: fn) {
-                self.warpPipeline = pipeline
-            } else {
-                self.warpPipeline = nil
-            }
         } else {
-            self.mtlDevice = nil
-            self.mtlCommandQueue = nil
-            self.warpPipeline = nil
             self.context = CIContext(options: options)
         }
         self.defaultSkinCubeData = ImageProcessor.buildSkinToneMaskCube(
@@ -1651,7 +1579,7 @@ final class ImageProcessor {
         return maskedOut
     }
 
-    // MARK: - True 2D Metal Compute Warp (Zero Grayscale Distortion, Zero Y-Flip, Anatomically Calibrated!)
+    // MARK: - Pure CPU Top-Left RGBA8 CGImage 2D Mesh/Liquify Warp (Zero CoreImage/Metal Y-Flip Traps!)
 
     private func applyLocalizedDisplacementReshape(
         base: CIImage,
@@ -1661,448 +1589,465 @@ final class ImageProcessor {
     ) -> CIImage {
         let w = extent.width
         let h = extent.height
-        guard w > 16, h > 16 else { return base }
+        let texW = Int(w.rounded())
+        let texH = Int(h.rounded())
+        guard texW > 16, texH > 16 else { return base }
 
-        let gridW = 192
-        let gridH = max(96, Int((Double(gridW) * Double(h / w)).rounded()))
-        let count = gridW * gridH
-        // True 2D inverse-mapping displacement in normalized bottom-left CIImage coordinates (dx, dy)
-        var dispGrid = [SIMD2<Float>](repeating: SIMD2<Float>(0, 0), count: count)
+        // Scale factors in case subject.imageExtent ever differs from current extent
+        let subW = subject.imageExtent.width > 1 ? subject.imageExtent.width : w
+        let subH = subject.imageExtent.height > 1 ? subject.imageExtent.height : h
+        let sx = w / subW
+        let sy = h / subH
 
-        let invW = Float(1.0 / w)
-        let invH = Float(1.0 / h)
+        // Exact same proven coordinate conversion as `Khung AI`:
+        // Vision/CIImage (origin BOTTOM-LEFT) -> CGContext RGBA8 (origin TOP-LEFT: y=0 at TOP, y=h at BOTTOM)
+        @inline(__always)
+        func toTopLeft(_ pt: CGPoint) -> CGPoint {
+            return CGPoint(x: pt.x * sx, y: h - (pt.y * sy))
+        }
 
-        // 1. Localized C2-smooth directional pinch/expand centered on a symmetric region (waist, hips, nose, limbs)
-        // `strength > 0` = SLIM/PINCH inward toward center along `angle`; `strength < 0` = EXPAND outward.
-        func addDirectionalEllipse(
-            center: CGPoint,
-            rx: CGFloat,
-            ry: CGFloat,
-            angle: CGFloat,
-            strength: Float
-        ) {
-            guard abs(strength) > 0.001, rx > 4, ry > 4 else { return }
-            let cx = Float(center.x) * invW
-            let cy = Float(center.y) * invH
-            let nrx = Float(rx) * invW
-            let nry = Float(ry) * invH
-            let cosA = Float(cos(angle))
-            let sinA = Float(sin(angle))
-            let maxR = max(nrx, nry)
+        // Grid resolution for smooth C2-continuous 2D mesh displacement in TOP-LEFT PIXELS (src = dst + disp)
+        let gridW = 144
+        let gridH = max(72, Int((Double(gridW) * Double(h / w)).rounded()))
+        let gridCount = gridW * gridH
+        var dispX = [Float](repeating: 0, count: gridCount)
+        var dispY = [Float](repeating: 0, count: gridCount)
 
-            let minGX = max(0, Int(((cx - maxR) * Float(gridW)).rounded(.down)))
-            let maxGX = min(gridW - 1, Int(((cx + maxR) * Float(gridW)).rounded(.up)))
-            let minGY = max(0, Int(((cy - maxR) * Float(gridH)).rounded(.down)))
-            let maxGY = min(gridH - 1, Int(((cy + maxR) * Float(gridH)).rounded(.up)))
+        let fwImg = Float(w)
+        let fhImg = Float(h)
+        let cellW = fwImg / Float(gridW - 1)
+        let cellH = fhImg / Float(gridH - 1)
+
+        // 1. Localized C2-smooth directional push in TOP-LEFT PIXEL coords:
+        // Visually pushes pixels near `center` by +(pushX, pushY) pixels -> inverse-map samples from -(pushX, pushY).
+        func addPush(center: CGPoint, radius: CGFloat, pushX: Float, pushY: Float) {
+            let r = Float(radius)
+            guard r > 3.0, (abs(pushX) > 0.05 || abs(pushY) > 0.05) else { return }
+            let cx = Float(center.x)
+            let cy = Float(center.y)
+            let invR2 = 1.0 / (r * r)
+
+            let minGX = max(0, Int(floor((cx - r) / cellW)))
+            let maxGX = min(gridW - 1, Int(ceil((cx + r) / cellW)))
+            let minGY = max(0, Int(floor((cy - r) / cellH)))
+            let maxGY = min(gridH - 1, Int(ceil((cy + r) / cellH)))
             guard minGX <= maxGX, minGY <= maxGY else { return }
 
             for gy in minGY...maxGY {
-                let ny = (Float(gy) + 0.5) / Float(gridH)
-                let relY = ny - cy
+                let py = Float(gy) * cellH
+                let dy = py - cy
+                let dy2 = dy * dy
+                let rowOff = gy * gridW
                 for gx in minGX...maxGX {
-                    let nx = (Float(gx) + 0.5) / Float(gridW)
-                    let relX = nx - cx
+                    let px = Float(gx) * cellW
+                    let dx = px - cx
+                    let r2 = (dx * dx + dy2) * invR2
+                    if r2 < 1.0 {
+                        let t = 1.0 - r2
+                        let wgt = t * t
+                        dispX[rowOff + gx] -= pushX * wgt
+                        dispY[rowOff + gx] -= pushY * wgt
+                    }
+                }
+            }
+        }
+
+        // 2. Localized C2-smooth radial shrink/enlarge in TOP-LEFT PIXEL coords:
+        // `strength > 0` = SHRINK/PINCH (samples farther from center); `strength < 0` = ENLARGE/BLOAT (samples closer to center).
+        func addRadial(center: CGPoint, radius: CGFloat, strength: Float) {
+            let r = Float(radius)
+            guard r > 3.0, abs(strength) > 0.001 else { return }
+            let cx = Float(center.x)
+            let cy = Float(center.y)
+            let invR2 = 1.0 / (r * r)
+
+            let minGX = max(0, Int(floor((cx - r) / cellW)))
+            let maxGX = min(gridW - 1, Int(ceil((cx + r) / cellW)))
+            let minGY = max(0, Int(floor((cy - r) / cellH)))
+            let maxGY = min(gridH - 1, Int(ceil((cy + r) / cellH)))
+            guard minGX <= maxGX, minGY <= maxGY else { return }
+
+            for gy in minGY...maxGY {
+                let py = Float(gy) * cellH
+                let dy = py - cy
+                let dy2 = dy * dy
+                let rowOff = gy * gridW
+                for gx in minGX...maxGX {
+                    let px = Float(gx) * cellW
+                    let dx = px - cx
+                    let r2 = (dx * dx + dy2) * invR2
+                    if r2 < 1.0 {
+                        let t = 1.0 - r2
+                        let wgt = t * t * strength
+                        dispX[rowOff + gx] += dx * wgt
+                        dispY[rowOff + gx] += dy * wgt
+                    }
+                }
+            }
+        }
+
+        // 3. Localized C2-smooth directional ellipse pinch/expand in TOP-LEFT PIXEL coords:
+        // `axisAngle` is in top-left screen coords (0 = horizontal right, pi/2 = vertical down).
+        // `strength > 0` = SLIM/PINCH along `axisAngle`; `strength < 0` = EXPAND along `axisAngle`.
+        func addDirectionalPinch(center: CGPoint, rx: CGFloat, ry: CGFloat, axisAngle: CGFloat, strength: Float) {
+            let frx = Float(rx)
+            let fry = Float(ry)
+            guard frx > 3.0, fry > 3.0, abs(strength) > 0.001 else { return }
+            let cx = Float(center.x)
+            let cy = Float(center.y)
+            let cosA = Float(cos(axisAngle))
+            let sinA = Float(sin(axisAngle))
+            let maxR = max(frx, fry)
+
+            let minGX = max(0, Int(floor((cx - maxR) / cellW)))
+            let maxGX = min(gridW - 1, Int(ceil((cx + maxR) / cellW)))
+            let minGY = max(0, Int(floor((cy - maxR) / cellH)))
+            let maxGY = min(gridH - 1, Int(ceil((cy + maxR) / cellH)))
+            guard minGX <= maxGX, minGY <= maxGY else { return }
+
+            for gy in minGY...maxGY {
+                let py = Float(gy) * cellH
+                let relY = py - cy
+                let rowOff = gy * gridW
+                for gx in minGX...maxGX {
+                    let px = Float(gx) * cellW
+                    let relX = px - cx
                     let u = relX * cosA + relY * sinA
                     let v = -relX * sinA + relY * cosA
-                    let nu = u / nrx
-                    let nv = v / nry
+                    let nu = u / frx
+                    let nv = v / fry
                     let r2 = nu * nu + nv * nv
                     if r2 < 1.0 {
-                        let falloff = (1.0 - r2) * (1.0 - r2)
-                        let du = u * strength * falloff
-                        let idx = gy * gridW + gx
-                        dispGrid[idx].x += du * cosA
-                        dispGrid[idx].y += du * sinA
+                        let t = 1.0 - r2
+                        let du = u * strength * t * t
+                        dispX[rowOff + gx] += du * cosA
+                        dispY[rowOff + gx] += du * sinA
                     }
                 }
             }
         }
 
-        // 2. Localized C2-smooth radial pinch/bloat (Big Eyes, Head Shrink, Chest, Mouth, Pinch/Bloat brush)
-        // `strength > 0` = PINCH/SHRINK; `strength < 0` = BLOAT/ENLARGE.
-        func addRadialZone(
-            center: CGPoint,
-            radius: CGFloat,
-            strength: Float
-        ) {
-            guard abs(strength) > 0.001, radius > 4 else { return }
-            let cx = Float(center.x) * invW
-            let cy = Float(center.y) * invH
-            let nrx = Float(radius) * invW
-            let nry = Float(radius) * invH
-
-            let minGX = max(0, Int(((cx - nrx) * Float(gridW)).rounded(.down)))
-            let maxGX = min(gridW - 1, Int(((cx + nrx) * Float(gridW)).rounded(.up)))
-            let minGY = max(0, Int(((cy - nry) * Float(gridH)).rounded(.down)))
-            let maxGY = min(gridH - 1, Int(((cy + nry) * Float(gridH)).rounded(.up)))
-            guard minGX <= maxGX, minGY <= maxGY else { return }
-
-            for gy in minGY...maxGY {
-                let ny = (Float(gy) + 0.5) / Float(gridH)
-                let relY = ny - cy
-                let nv = relY / nry
-                for gx in minGX...maxGX {
-                    let nx = (Float(gx) + 0.5) / Float(gridW)
-                    let relX = nx - cx
-                    let nu = relX / nrx
-                    let r2 = nu * nu + nv * nv
-                    if r2 < 1.0 {
-                        let falloff = (1.0 - r2) * (1.0 - r2)
-                        let idx = gy * gridW + gx
-                        dispGrid[idx].x += relX * strength * falloff
-                        dispGrid[idx].y += relY * strength * falloff
-                    }
-                }
-            }
-        }
-
-        // 3. Localized C2-smooth directional push (Cheeks, Jaw, Chin, Forehead, Shoulders, Smile, Manual Push brush)
-        // Visually pushes pixels near `center` in direction +(pushDX, pushDY) in normalized bottom-left coords.
-        func addPushZone(
-            center: CGPoint,
-            radius: CGFloat,
-            pushDX: Float,
-            pushDY: Float
-        ) {
-            guard radius > 4, (abs(pushDX) > 0.00015 || abs(pushDY) > 0.00015) else { return }
-            let cx = Float(center.x) * invW
-            let cy = Float(center.y) * invH
-            let nrx = Float(radius) * invW
-            let nry = Float(radius) * invH
-
-            let minGX = max(0, Int(((cx - nrx) * Float(gridW)).rounded(.down)))
-            let maxGX = min(gridW - 1, Int(((cx + nrx) * Float(gridW)).rounded(.up)))
-            let minGY = max(0, Int(((cy - nry) * Float(gridH)).rounded(.down)))
-            let maxGY = min(gridH - 1, Int(((cy + nry) * Float(gridH)).rounded(.up)))
-            guard minGX <= maxGX, minGY <= maxGY else { return }
-
-            for gy in minGY...maxGY {
-                let ny = (Float(gy) + 0.5) / Float(gridH)
-                let nv = (ny - cy) / nry
-                for gx in minGX...maxGX {
-                    let nx = (Float(gx) + 0.5) / Float(gridW)
-                    let nu = (nx - cx) / nrx
-                    let r2 = nu * nu + nv * nv
-                    if r2 < 1.0 {
-                        let falloff = (1.0 - r2) * (1.0 - r2)
-                        let idx = gy * gridW + gx
-                        // Inverse map: to move visual content by +(pushDX, pushDY), sample from -(pushDX, pushDY)
-                        dispGrid[idx].x -= pushDX * falloff
-                        dispGrid[idx].y -= pushDY * falloff
-                    }
-                }
-            }
-        }
-
-        // --- A. NẮN DÁNG AI (Anatomically calibrated localized body warps) ---
+        // --- A. NẮN DÁNG AI (Tất cả tọa độ đều đã quy đổi chuẩn Top-Left giống Khung AI!) ---
         for body in subject.bodies {
-            let j = body.joints
+            var jTL: [String: CGPoint] = [:]
+            for (k, v) in body.joints {
+                jTL[k] = toTopLeft(v)
+            }
+
             let shW: CGFloat
-            if let sw = body.shoulderWidth {
-                shW = sw
-            } else if let hw = body.hipWidth {
-                shW = hw * 1.22
-            } else if let th = body.torsoHeight {
-                shW = th * 0.55
+            if let lSh = jTL["leftShoulder"], let rSh = jTL["rightShoulder"] {
+                shW = max(12.0, hypot(rSh.x - lSh.x, rSh.y - lSh.y))
+            } else if let lHip = jTL["leftHip"], let rHip = jTL["rightHip"] {
+                shW = max(12.0, hypot(rHip.x - lHip.x, rHip.y - lHip.y) * 1.22)
             } else {
                 shW = min(w, h) * 0.18
             }
-            let hipW = body.hipWidth ?? (shW * 0.85)
-            let torsoH = body.torsoHeight ?? (shW * 1.45)
-            let spineAngle = body.torsoAngle
-            let crossSpine = spineAngle + (.pi / 2.0)
 
-            // 1. Thon gọn cả người (Gentle horizontal slimming strictly inside torso/hips envelope)
-            if abs(settings.bodySlim) > 0.5, let midHip = body.midHip, let midSh = body.midShoulder {
+            let hipW: CGFloat
+            if let lHip = jTL["leftHip"], let rHip = jTL["rightHip"] {
+                hipW = max(12.0, hypot(rHip.x - lHip.x, rHip.y - lHip.y))
+            } else {
+                hipW = shW * 0.85
+            }
+
+            let midShTL: CGPoint? = body.midShoulder.map { toTopLeft($0) }
+            let midHipTL: CGPoint? = body.midHip.map { toTopLeft($0) }
+            let waistTL: CGPoint? = body.waistCenter.map { toTopLeft($0) }
+            let chestTL: CGPoint? = body.chestCenter.map { toTopLeft($0) }
+
+            let torsoH: CGFloat
+            let crossSpineAngle: CGFloat
+            if let ms = midShTL, let mh = midHipTL {
+                torsoH = max(20.0, hypot(mh.x - ms.x, mh.y - ms.y))
+                // Spine runs from midSh -> midHip (downward in top-left); perpendicular is horizontal across body
+                crossSpineAngle = atan2(mh.y - ms.y, mh.x - ms.x) - (.pi / 2.0)
+            } else {
+                torsoH = shW * 1.45
+                crossSpineAngle = 0.0
+            }
+
+            // 1. Thon gọn cả người
+            if abs(settings.bodySlim) > 0.5, let ms = midShTL, let mh = midHipTL {
                 let s = Float(settings.bodySlim / 100.0) * 0.16
-                let bodyCenter = CGPoint(x: (midSh.x + midHip.x) * 0.5, y: midHip.y)
-                addDirectionalEllipse(
-                    center: bodyCenter,
-                    rx: max(shW, hipW) * 0.90,
-                    ry: torsoH * 1.15,
-                    angle: crossSpine,
-                    strength: s
-                )
+                let center = CGPoint(x: (ms.x + mh.x) * 0.5, y: mh.y)
+                addDirectionalPinch(center: center, rx: max(shW, hipW) * 0.90, ry: torsoH * 1.15, axisAngle: crossSpineAngle, strength: s)
             }
 
-            // 2. Vai (Push left & right shoulders inward toward midShoulder — never pulls the neck outward!)
-            if abs(settings.bodyShoulder) > 0.5,
-               let lSh = j["leftShoulder"],
-               let rSh = j["rightShoulder"] {
-                let midSh = CGPoint(x: (lSh.x + rSh.x) * 0.5, y: (lSh.y + rSh.y) * 0.5)
-                let mag = Float(settings.bodyShoulder / 100.0) * Float(shW * 0.085)
-                let radius = shW * 0.36
+            // 2. Vai (Đẩy 2 đầu vai vào tâm cổ vai, không kéo biến dạng cổ/mặt)
+            if abs(settings.bodyShoulder) > 0.5, let lSh = jTL["leftShoulder"], let rSh = jTL["rightShoulder"] {
+                let mid = CGPoint(x: (lSh.x + rSh.x) * 0.5, y: (lSh.y + rSh.y) * 0.5)
+                let mag = Float(settings.bodyShoulder / 100.0) * Float(shW * 0.095)
+                let rad = shW * 0.36
 
-                let lDirX = Float(midSh.x - lSh.x)
-                let lDirY = Float(midSh.y - lSh.y)
-                let lLen = max(1.0, hypot(lDirX, lDirY))
-                addPushZone(center: lSh, radius: radius, pushDX: (lDirX / lLen) * mag * invW, pushDY: (lDirY / lLen) * mag * invH)
+                let ldx = Float(mid.x - lSh.x)
+                let ldy = Float(mid.y - lSh.y)
+                let llen = max(1.0, hypot(ldx, ldy))
+                addPush(center: lSh, radius: rad, pushX: (ldx / llen) * mag, pushY: (ldy / llen) * mag)
 
-                let rDirX = Float(midSh.x - rSh.x)
-                let rDirY = Float(midSh.y - rSh.y)
-                let rLen = max(1.0, hypot(rDirX, rDirY))
-                addPushZone(center: rSh, radius: radius, pushDX: (rDirX / rLen) * mag * invW, pushDY: (rDirY / rLen) * mag * invH)
+                let rdx = Float(mid.x - rSh.x)
+                let rdy = Float(mid.y - rSh.y)
+                let rlen = max(1.0, hypot(rdx, rdy))
+                addPush(center: rSh, radius: rad, pushX: (rdx / rlen) * mag, pushY: (rdy / rlen) * mag)
             }
 
-            // 3. Ngực (Gentle localized radial expand/contract)
-            if abs(settings.bodyChest) > 0.5, let chest = body.chestCenter {
-                let s = Float(-settings.bodyChest / 100.0) * 0.16
-                addRadialZone(center: chest, radius: shW * 0.38, strength: s)
+            // 3. Ngực
+            if abs(settings.bodyChest) > 0.5, let chest = chestTL {
+                let s = Float(-settings.bodyChest / 100.0) * 0.18
+                addRadial(center: chest, radius: shW * 0.38, strength: s)
             }
 
-            // 4. Eo (Localized horizontal pinch at waistCenter)
-            if abs(settings.waistSlim) > 0.5, let waist = body.waistCenter {
-                let s = Float(settings.waistSlim / 100.0) * 0.26
-                addDirectionalEllipse(
-                    center: waist,
-                    rx: max(shW, hipW) * 0.72,
-                    ry: torsoH * 0.34,
-                    angle: crossSpine,
-                    strength: s
-                )
+            // 4. Eo
+            if abs(settings.waistSlim) > 0.5, let waist = waistTL {
+                let s = Float(settings.waistSlim / 100.0) * 0.28
+                addDirectionalPinch(center: waist, rx: max(shW, hipW) * 0.72, ry: torsoH * 0.36, axisAngle: crossSpineAngle, strength: s)
             }
 
-            // 5. Hông (Localized horizontal expand/contract at midHip)
-            if abs(settings.bodyHips) > 0.5, let midHip = body.midHip {
-                let s = Float(-settings.bodyHips / 100.0) * 0.20
-                addDirectionalEllipse(
-                    center: midHip,
-                    rx: max(shW, hipW) * 0.76,
-                    ry: torsoH * 0.32,
-                    angle: crossSpine,
-                    strength: s
-                )
+            // 5. Hông
+            if abs(settings.bodyHips) > 0.5, let mh = midHipTL {
+                let s = Float(-settings.bodyHips / 100.0) * 0.22
+                addDirectionalPinch(center: mh, rx: max(shW, hipW) * 0.78, ry: torsoH * 0.34, axisAngle: crossSpineAngle, strength: s)
             }
 
-            // 6. Bắp tay (Perpendicular to shoulder->elbow bone)
+            // 6. Bắp tay
             if abs(settings.bodyArms) > 0.5 {
-                let s = Float(settings.bodyArms / 100.0) * 0.22
-                if let lSh = j["leftShoulder"], let lEl = j["leftElbow"] {
-                    let len = hypot(lEl.x - lSh.x, lEl.y - lSh.y)
+                let s = Float(settings.bodyArms / 100.0) * 0.24
+                if let a = jTL["leftShoulder"], let b = jTL["leftElbow"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 12 {
-                        let pt = CGPoint(x: lSh.x + (lEl.x - lSh.x) * 0.45, y: lSh.y + (lEl.y - lSh.y) * 0.45)
-                        let perp = atan2(lEl.y - lSh.y, lEl.x - lSh.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.30, shW * 0.24), ry: len * 0.42, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.45, y: a.y + (b.y - a.y) * 0.45)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.30, shW * 0.25), ry: len * 0.42, axisAngle: perp, strength: s)
                     }
                 }
-                if let rSh = j["rightShoulder"], let rEl = j["rightElbow"] {
-                    let len = hypot(rEl.x - rSh.x, rEl.y - rSh.y)
+                if let a = jTL["rightShoulder"], let b = jTL["rightElbow"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 12 {
-                        let pt = CGPoint(x: rSh.x + (rEl.x - rSh.x) * 0.45, y: rSh.y + (rEl.y - rSh.y) * 0.45)
-                        let perp = atan2(rEl.y - rSh.y, rEl.x - rSh.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.30, shW * 0.24), ry: len * 0.42, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.45, y: a.y + (b.y - a.y) * 0.45)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.30, shW * 0.25), ry: len * 0.42, axisAngle: perp, strength: s)
                     }
                 }
             }
 
-            // 7. Đùi (Perpendicular to hip->knee bone)
+            // 7. Đùi
             if abs(settings.bodyThighs) > 0.5 {
-                let s = Float(settings.bodyThighs / 100.0) * 0.22
-                if let lh = j["leftHip"], let lk = j["leftKnee"] {
-                    let len = hypot(lk.x - lh.x, lk.y - lh.y)
+                let s = Float(settings.bodyThighs / 100.0) * 0.24
+                if let a = jTL["leftHip"], let b = jTL["leftKnee"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 16 {
-                        let pt = CGPoint(x: lh.x + (lk.x - lh.x) * 0.45, y: lh.y + (lk.y - lh.y) * 0.45)
-                        let perp = atan2(lk.y - lh.y, lk.x - lh.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.32, hipW * 0.44), ry: len * 0.44, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.45, y: a.y + (b.y - a.y) * 0.45)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.32, hipW * 0.44), ry: len * 0.44, axisAngle: perp, strength: s)
                     }
                 }
-                if let rh = j["rightHip"], let rk = j["rightKnee"] {
-                    let len = hypot(rk.x - rh.x, rk.y - rh.y)
+                if let a = jTL["rightHip"], let b = jTL["rightKnee"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 16 {
-                        let pt = CGPoint(x: rh.x + (rk.x - rh.x) * 0.45, y: rh.y + (rk.y - rh.y) * 0.45)
-                        let perp = atan2(rk.y - rh.y, rk.x - rh.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.32, hipW * 0.44), ry: len * 0.44, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.45, y: a.y + (b.y - a.y) * 0.45)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.32, hipW * 0.44), ry: len * 0.44, axisAngle: perp, strength: s)
                     }
                 }
             }
 
-            // 8. Bắp chân (Perpendicular to knee->ankle bone)
+            // 8. Bắp chân
             if abs(settings.bodyCalves) > 0.5 {
-                let s = Float(settings.bodyCalves / 100.0) * 0.20
-                if let lk = j["leftKnee"], let la = j["leftAnkle"] {
-                    let len = hypot(la.x - lk.x, la.y - lk.y)
+                let s = Float(settings.bodyCalves / 100.0) * 0.22
+                if let a = jTL["leftKnee"], let b = jTL["leftAnkle"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 14 {
-                        let pt = CGPoint(x: lk.x + (la.x - lk.x) * 0.38, y: lk.y + (la.y - lk.y) * 0.38)
-                        let perp = atan2(la.y - lk.y, la.x - lk.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.25, hipW * 0.32), ry: len * 0.40, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.38, y: a.y + (b.y - a.y) * 0.38)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.25, hipW * 0.32), ry: len * 0.40, axisAngle: perp, strength: s)
                     }
                 }
-                if let rk = j["rightKnee"], let ra = j["rightAnkle"] {
-                    let len = hypot(ra.x - rk.x, ra.y - rk.y)
+                if let a = jTL["rightKnee"], let b = jTL["rightAnkle"] {
+                    let len = hypot(b.x - a.x, b.y - a.y)
                     if len > 14 {
-                        let pt = CGPoint(x: rk.x + (ra.x - rk.x) * 0.38, y: rk.y + (ra.y - rk.y) * 0.38)
-                        let perp = atan2(ra.y - rk.y, ra.x - rk.x) + (.pi / 2.0)
-                        addDirectionalEllipse(center: pt, rx: min(len * 0.25, hipW * 0.32), ry: len * 0.40, angle: perp, strength: s)
+                        let pt = CGPoint(x: a.x + (b.x - a.x) * 0.38, y: a.y + (b.y - a.y) * 0.38)
+                        let perp = atan2(b.y - a.y, b.x - a.x) + (.pi / 2.0)
+                        addDirectionalPinch(center: pt, rx: min(len * 0.25, hipW * 0.32), ry: len * 0.40, axisAngle: perp, strength: s)
                     }
                 }
             }
         }
 
-        // 9. Kéo dài chân (Smooth vertical stretch strictly below hip line — zero horizontal squash!)
+        // 9. Kéo dài chân (Chỉ kéo mượt vùng dưới hông `py > hipY` theo chiều dọc, tuyệt đối không bóp ngang!)
         if abs(settings.legStretch) > 0.5 {
-            let stretchFactor = Float(settings.legStretch / 100.0) * 0.13
-            var hipNormY: Float = Float(1.0 - settings.legLinePosition)
+            let stretchRatio = Float(settings.legStretch / 100.0) * 0.12
+            var hipY: Float = Float(settings.legLinePosition) * fhImg
             if let primaryHip = subject.bodies.first?.midHip {
-                let detectedNormY = Float(primaryHip.y / h)
-                if detectedNormY >= 0.18 && detectedNormY <= 0.72 {
-                    hipNormY = detectedNormY
+                let detY = Float(toTopLeft(primaryHip).y)
+                if detY >= fhImg * 0.28 && detY <= fhImg * 0.82 {
+                    hipY = detY
                 }
             }
+            let legSpan = max(20.0, fhImg - hipY)
             for gy in 0..<gridH {
-                let ny = (Float(gy) + 0.5) / Float(gridH)
-                if ny < hipNormY {
-                    let t = (hipNormY - ny) / max(0.05, hipNormY)
+                let py = Float(gy) * cellH
+                if py > hipY {
+                    let t = min(1.0, (py - hipY) / legSpan) // 0 tại hông -> 1 tại chân ảnh
                     let smoothT = t * t * (3.0 - 2.0 * t)
-                    let dy = stretchFactor * hipNormY * smoothT * 0.65
+                    // Lấy mẫu ngược lên phía trên (srcY = py - dy) -> kéo dài phần chân xuống dưới mượt mà
+                    let shiftUp = stretchRatio * legSpan * smoothT * 0.72
+                    let rowOff = gy * gridW
                     for gx in 0..<gridW {
-                        dispGrid[gy * gridW + gx].y += dy
+                        dispY[rowOff + gx] -= shiftUp
                     }
                 }
             }
         }
 
-        // --- B. NẮN MẶT & THU NHỎ ĐẦU AI (Anatomical Inward Push on Contour — Zero Nose/Mouth Smear!) ---
+        // --- B. NẮN MẶT & THU NHỎ ĐẦU AI (Tọa độ Top-Left: y nhỏ = trán, y lớn = cằm!) ---
         for face in subject.faces {
-            let fr = face.rect
-            let fw = fr.width
-            let fh = fr.height
-            let roll = face.rollAngle
-            let contour = face.contour
-            let faceCenterX = fr.midX
-            let faceCenterY = fr.midY
+            let fw = face.rect.width * sx
+            let fh = face.rect.height * sy
+            let topY = h - (face.rect.maxY * sy)
+            let bottomY = h - (face.rect.minY * sy)
+            let leftX = face.rect.minX * sx
+            let rightX = face.rect.maxX * sx
+            let faceCenterX = (leftX + rightX) * 0.5
+            let faceCenterY = (topY + bottomY) * 0.5
+            let contourTL = face.contour.map { toTopLeft($0) }
 
-            // Unit vectors along face horizontal (right) and vertical (up) in bottom-left CIImage coords
-            let rightX = Float(cos(roll))
-            let rightY = Float(sin(roll))
-            let upX = Float(-sin(roll))
-            let upY = Float(cos(roll))
+            // In top-left coords, screen roll angle is `-face.rollAngle`
+            let screenRoll = -face.rollAngle
+            let rightVecX = Float(cos(screenRoll))
+            let rightVecY = Float(sin(screenRoll))
+            // Down vector (from forehead -> chin in top-left coords)
+            let downVecX = Float(-sin(screenRoll))
+            let downVecY = Float(cos(screenRoll))
 
-            // Helper: push a contour point inward toward the face centerline
-            func pushContourInward(point: CGPoint, radius: CGFloat, pixels: Float) {
+            func pushFaceContourInward(point: CGPoint, radius: CGFloat, pixels: Float) {
                 let toCenterX = Float(faceCenterX - point.x)
                 let toCenterY = Float(faceCenterY - point.y)
-                let proj = toCenterX * rightX + toCenterY * rightY
+                let proj = toCenterX * rightVecX + toCenterY * rightVecY
                 let sign: Float = proj >= 0 ? 1.0 : -1.0
-                let dx = rightX * sign * pixels * invW
-                let dy = rightY * sign * pixels * invH
-                addPushZone(center: point, radius: radius, pushDX: dx, pushDY: dy)
+                addPush(center: point, radius: radius, pushX: rightVecX * sign * pixels, pushY: rightVecY * sign * pixels)
             }
 
-            // 1. Thu nhỏ đầu
+            // 1. Thu nhỏ đầu (tâm đầu hơi cao hơn tâm mặt một chút -> y nhỏ hơn trong Top-Left)
             if abs(settings.headShrink) > 0.5 {
-                let headCenter = CGPoint(x: faceCenterX, y: faceCenterY + fh * 0.10)
-                addRadialZone(center: headCenter, radius: max(fw, fh) * 0.85, strength: Float(settings.headShrink / 100.0) * 0.14)
+                let headCenter = CGPoint(x: faceCenterX, y: faceCenterY - fh * 0.10)
+                addRadial(center: headCenter, radius: max(fw, fh) * 0.85, strength: Float(settings.headShrink / 100.0) * 0.14)
             }
 
-            // 2. Thon mặt (Push left & right cheek edges smoothly INWARD toward face center)
+            // 2. Thon mặt (Đẩy 2 bên má vào tâm mặt)
             if abs(settings.faceSlim) > 0.5 {
-                let px = Float(settings.faceSlim / 100.0) * Float(fw * 0.055)
+                let px = Float(settings.faceSlim / 100.0) * Float(fw * 0.065)
                 let r = fw * 0.34
-                let lCheek = contour.count >= 15 ? contour[2] : CGPoint(x: fr.minX + fw * 0.12, y: fr.minY + fh * 0.45)
-                let rCheek = contour.count >= 15 ? contour[contour.count - 3] : CGPoint(x: fr.maxX - fw * 0.12, y: fr.minY + fh * 0.45)
-                pushContourInward(point: lCheek, radius: r, pixels: px)
-                pushContourInward(point: rCheek, radius: r, pixels: px)
+                let lCheek = contourTL.count >= 15 ? contourTL[2] : CGPoint(x: leftX + fw * 0.12, y: topY + fh * 0.55)
+                let rCheek = contourTL.count >= 15 ? contourTL[contourTL.count - 3] : CGPoint(x: rightX - fw * 0.12, y: topY + fh * 0.55)
+                pushFaceContourInward(point: lCheek, radius: r, pixels: px)
+                pushFaceContourInward(point: rCheek, radius: r, pixels: px)
             }
 
-            // 3. Hàm (Push left & right lower jaw contours smoothly INWARD toward face center)
+            // 3. Hàm (Đẩy 2 bên xương hàm dưới vào tâm)
             if abs(settings.faceJaw) > 0.5 {
-                let px = Float(settings.faceJaw / 100.0) * Float(fw * 0.060)
+                let px = Float(settings.faceJaw / 100.0) * Float(fw * 0.070)
                 let r = fw * 0.30
-                let lJaw = contour.count >= 15 ? contour[5] : CGPoint(x: fr.minX + fw * 0.22, y: fr.minY + fh * 0.20)
-                let rJaw = contour.count >= 15 ? contour[contour.count - 6] : CGPoint(x: fr.maxX - fw * 0.22, y: fr.minY + fh * 0.20)
-                pushContourInward(point: lJaw, radius: r, pixels: px)
-                pushContourInward(point: rJaw, radius: r, pixels: px)
+                let lJaw = contourTL.count >= 15 ? contourTL[5] : CGPoint(x: leftX + fw * 0.22, y: bottomY - fh * 0.20)
+                let rJaw = contourTL.count >= 15 ? contourTL[contourTL.count - 6] : CGPoint(x: rightX - fw * 0.22, y: bottomY - fh * 0.20)
+                pushFaceContourInward(point: lJaw, radius: r, pixels: px)
+                pushFaceContourInward(point: rJaw, radius: r, pixels: px)
             }
 
-            // 4. Cằm (+100 lengthens chin slightly downward; -100 shortens chin upward)
+            // 4. Cằm (+100 kéo cằm dài xuống dưới `+downVec`; -100 thu ngắn cằm lên trên `-downVec`)
             if abs(settings.faceChin) > 0.5 {
-                let px = Float(-settings.faceChin / 100.0) * Float(fh * 0.055)
-                let chinPt = contour.count >= 9 ? contour[contour.count / 2] : CGPoint(x: faceCenterX, y: fr.minY + fh * 0.06)
-                addPushZone(center: chinPt, radius: fw * 0.26, pushDX: upX * px * invW, pushDY: upY * px * invH)
+                let px = Float(settings.faceChin / 100.0) * Float(fh * 0.060)
+                let chinPt = contourTL.count >= 9 ? contourTL[contourTL.count / 2] : CGPoint(x: faceCenterX, y: bottomY - fh * 0.05)
+                addPush(center: chinPt, radius: fw * 0.26, pushX: downVecX * px, pushY: downVecY * px)
             }
 
-            // 5. Trán (+100 lowers hairline gently; -100 raises forehead)
+            // 5. Trán (+100 hạ nhẹ chân tóc xuống dưới `+downVec`; -100 nâng trán cao lên `-downVec`)
             if abs(settings.faceForehead) > 0.5 {
-                let px = Float(-settings.faceForehead / 100.0) * Float(fh * 0.050)
-                let fhPt = CGPoint(x: faceCenterX, y: fr.maxY - fh * 0.04)
-                addPushZone(center: fhPt, radius: fw * 0.38, pushDX: upX * px * invW, pushDY: upY * px * invH)
+                let px = Float(settings.faceForehead / 100.0) * Float(fh * 0.055)
+                let fhPt = CGPoint(x: faceCenterX, y: topY + fh * 0.04)
+                addPush(center: fhPt, radius: fw * 0.38, pushX: downVecX * px, pushY: downVecY * px)
             }
 
-            // 6. Mắt to (Localized radial enlarge on eye centers)
+            // 6. Mắt to
             if abs(settings.faceBigEyes) > 0.5 {
-                let s = Float(-settings.faceBigEyes / 100.0) * 0.20
-                let r = max(fw * 0.14, face.eyeDistance * 0.36)
-                if let lEye = face.leftEyeCenter { addRadialZone(center: lEye, radius: r, strength: s) }
-                if let rEye = face.rightEyeCenter { addRadialZone(center: rEye, radius: r, strength: s) }
+                let s = Float(-settings.faceBigEyes / 100.0) * 0.22
+                let eyeDist = face.eyeDistance * sx
+                let r = max(fw * 0.14, eyeDist * 0.36)
+                if let lEye = face.leftEyeCenter { addRadial(center: toTopLeft(lEye), radius: r, strength: s) }
+                if let rEye = face.rightEyeCenter { addRadial(center: toTopLeft(rEye), radius: r, strength: s) }
             }
 
-            // 7. Thon mũi (Symmetric horizontal pinch centered on nose tip/bridge)
+            // 7. Thon mũi
             if abs(settings.faceSlimNose) > 0.5, let nosePt = face.noseCenter {
-                let s = Float(settings.faceSlimNose / 100.0) * 0.22
-                addDirectionalEllipse(center: nosePt, rx: fw * 0.17, ry: fh * 0.15, angle: roll, strength: s)
+                let s = Float(settings.faceSlimNose / 100.0) * 0.24
+                addDirectionalPinch(center: toTopLeft(nosePt), rx: fw * 0.17, ry: fh * 0.15, axisAngle: screenRoll, strength: s)
             }
 
-            // 8. Miệng (Localized radial scale centered on mouth)
+            // 8. Miệng
             if abs(settings.faceMouth) > 0.5, let mouthPt = face.mouthCenter {
-                let s = Float(-settings.faceMouth / 100.0) * 0.18
-                addRadialZone(center: mouthPt, radius: fw * 0.20, strength: s)
+                let s = Float(-settings.faceMouth / 100.0) * 0.20
+                addRadial(center: toTopLeft(mouthPt), radius: fw * 0.20, strength: s)
             }
 
-            // 9. Nụ cười (Gentle upward + slight outward lift on mouth corners)
+            // 9. Nụ cười (Nâng nhẹ 2 khoé miệng lên trên `-downVec` và hơi mở rộng ra ngoài)
             if abs(settings.faceSmile) > 0.5,
                let lCorner = face.mouthLeftCorner,
                let rCorner = face.mouthRightCorner {
-                let liftPx = Float(settings.faceSmile / 100.0) * Float(fh * 0.035)
-                let outPx = Float(settings.faceSmile / 100.0) * Float(fw * 0.010)
+                let liftPx = Float(settings.faceSmile / 100.0) * Float(fh * 0.040)
+                let outPx = Float(settings.faceSmile / 100.0) * Float(fw * 0.012)
                 let r = fw * 0.14
-                addPushZone(
-                    center: lCorner,
+                addPush(
+                    center: toTopLeft(lCorner),
                     radius: r,
-                    pushDX: (upX * liftPx - rightX * outPx) * invW,
-                    pushDY: (upY * liftPx - rightY * outPx) * invH
+                    pushX: -downVecX * liftPx - rightVecX * outPx,
+                    pushY: -downVecY * liftPx - rightVecY * outPx
                 )
-                addPushZone(
-                    center: rCorner,
+                addPush(
+                    center: toTopLeft(rCorner),
                     radius: r,
-                    pushDX: (upX * liftPx + rightX * outPx) * invW,
-                    pushDY: (upY * liftPx + rightY * outPx) * invH
+                    pushX: -downVecX * liftPx + rightVecX * outPx,
+                    pushY: -downVecY * liftPx + rightVecY * outPx
                 )
             }
         }
 
-        // --- C. CỌ NẮN TAY THỦ CÔNG (Liquify Strokes) ---
+        // --- C. CỌ NẮN TAY THỦ CÔNG (Liquify Strokes -> Top-Left pixels) ---
         let minDim = min(w, h)
         for stroke in settings.liquifyStrokes {
-            let center = CGPoint(x: CGFloat(stroke.x) * w, y: CGFloat(stroke.y) * h)
+            let center = CGPoint(x: CGFloat(stroke.x) * w, y: (1.0 - CGFloat(stroke.y)) * h)
             let r = max(12.0, minDim * CGFloat(stroke.radius))
             let str = Float(stroke.strength)
             switch stroke.kind {
             case 0: // Đẩy
-                addPushZone(center: center, radius: r, pushDX: Float(stroke.dx) * str * 0.70, pushDY: Float(stroke.dy) * str * 0.70)
+                addPush(center: center, radius: r, pushX: Float(stroke.dx) * fwImg * str * 0.70, pushY: -Float(stroke.dy) * fhImg * str * 0.70)
             case 1: // Thu
-                addRadialZone(center: center, radius: r, strength: str * 0.28)
+                addRadial(center: center, radius: r, strength: str * 0.28)
             default: // Phồng
-                addRadialZone(center: center, radius: r, strength: -str * 0.28)
+                addRadial(center: center, radius: r, strength: -str * 0.28)
             }
         }
 
         // --- D. Global Safety Clamp & Non-Zero Check ---
+        let maxDispX = fwImg * 0.12
+        let maxDispY = fhImg * 0.12
         var hasNonZero = false
-        for i in 0..<count {
-            let dx = max(-0.12, min(0.12, dispGrid[i].x))
-            let dy = max(-0.12, min(0.12, dispGrid[i].y))
-            dispGrid[i] = SIMD2<Float>(dx, dy)
-            if abs(dx) > 1e-5 || abs(dy) > 1e-5 {
+        for i in 0..<gridCount {
+            let dx = max(-maxDispX, min(maxDispX, dispX[i]))
+            let dy = max(-maxDispY, min(maxDispY, dispY[i]))
+            dispX[i] = dx
+            dispY[i] = dy
+            if abs(dx) > 0.05 || abs(dy) > 0.05 {
                 hasNonZero = true
             }
         }
         guard hasNonZero else { return base }
 
-        // --- E. Execute True 2D Metal Compute Warp (Zero Y-Flip, Full 32-bit Float Displacement!) ---
-        guard let warped = applyMetal2DWarp(
+        // --- E. Pure CPU Multi-Core RGBA8 CGImage Bilinear Warp (100% Upright, Zero Y-Flip!) ---
+        guard let warped = applyCPUBilinearWarp(
             base: base,
             extent: extent,
-            dispGrid: dispGrid,
+            texW: texW,
+            texH: texH,
+            dispX: dispX,
+            dispY: dispY,
             gridW: gridW,
             gridH: gridH
         ) else {
@@ -2140,91 +2085,136 @@ final class ImageProcessor {
         return warped
     }
 
-    private func applyMetal2DWarp(
+    private func applyCPUBilinearWarp(
         base: CIImage,
         extent: CGRect,
-        dispGrid: [SIMD2<Float>],
+        texW: Int,
+        texH: Int,
+        dispX: [Float],
+        dispY: [Float],
         gridW: Int,
         gridH: Int
     ) -> CIImage? {
-        guard let device = mtlDevice,
-              let queue = mtlCommandQueue,
-              let pipeline = warpPipeline else {
-            return nil
+        guard let srcCG = context.createCGImage(base, from: extent) else { return nil }
+
+        let bytesPerRow = texW * 4
+        let totalBytes = bytesPerRow * texH
+        var srcBytes = [UInt8](repeating: 0, count: totalBytes)
+        var dstBytes = [UInt8](repeating: 0, count: totalBytes)
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let drew = srcBytes.withUnsafeMutableBytes { rawPtr -> Bool in
+            guard let ptr = rawPtr.baseAddress,
+                  let ctx = CGContext(
+                    data: ptr,
+                    width: texW,
+                    height: texH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: cs,
+                    bitmapInfo: bitmapInfo
+                  ) else { return false }
+            ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: texW, height: texH))
+            return true
+        }
+        guard drew else { return nil }
+
+        let invCellW = Float(gridW - 1) / Float(max(1, texW - 1))
+        let invCellH = Float(gridH - 1) / Float(max(1, texH - 1))
+        let maxX = Float(texW - 1)
+        let maxY = Float(texH - 1)
+        let maxGX = gridW - 1
+        let maxGY = gridH - 1
+
+        srcBytes.withUnsafeBufferPointer { srcPtr in
+            dstBytes.withUnsafeMutableBufferPointer { dstPtr in
+                dispX.withUnsafeBufferPointer { dxPtr in
+                    dispY.withUnsafeBufferPointer { dyPtr in
+                        guard let sBase = srcPtr.baseAddress,
+                              let dBase = dstPtr.baseAddress,
+                              let dxBase = dxPtr.baseAddress,
+                              let dyBase = dyPtr.baseAddress else { return }
+
+                        DispatchQueue.concurrentPerform(iterations: texH) { y in
+                            let gyf = Float(y) * invCellH
+                            let gy0 = min(maxGY, Int(gyf))
+                            let gy1 = min(maxGY, gy0 + 1)
+                            let fy = gyf - Float(gy0)
+                            let oneMinusFy = 1.0 - fy
+
+                            let gRow0 = gy0 * gridW
+                            let gRow1 = gy1 * gridW
+                            let dstRowOff = y * bytesPerRow
+
+                            for x in 0..<texW {
+                                let gxf = Float(x) * invCellW
+                                let gx0 = min(maxGX, Int(gxf))
+                                let gx1 = min(maxGX, gx0 + 1)
+                                let fx = gxf - Float(gx0)
+                                let oneMinusFx = 1.0 - fx
+
+                                let i00 = gRow0 + gx0
+                                let i10 = gRow0 + gx1
+                                let i01 = gRow1 + gx0
+                                let i11 = gRow1 + gx1
+
+                                let d0x = dxBase[i00] * oneMinusFx + dxBase[i10] * fx
+                                let d1x = dxBase[i01] * oneMinusFx + dxBase[i11] * fx
+                                let dx = d0x * oneMinusFy + d1x * fy
+
+                                let d0y = dyBase[i00] * oneMinusFx + dyBase[i10] * fx
+                                let d1y = dyBase[i01] * oneMinusFx + dyBase[i11] * fx
+                                let dy = d0y * oneMinusFy + d1y * fy
+
+                                let sx = max(0.0, min(maxX, Float(x) + dx))
+                                let sy = max(0.0, min(maxY, Float(y) + dy))
+
+                                let x0 = Int(sx)
+                                let y0 = Int(sy)
+                                let x1 = min(texW - 1, x0 + 1)
+                                let y1 = min(texH - 1, y0 + 1)
+                                let tx = sx - Float(x0)
+                                let ty = sy - Float(y0)
+                                let w00 = (1.0 - tx) * (1.0 - ty)
+                                let w10 = tx * (1.0 - ty)
+                                let w01 = (1.0 - tx) * ty
+                                let w11 = tx * ty
+
+                                let p00 = y0 * bytesPerRow + x0 * 4
+                                let p10 = y0 * bytesPerRow + x1 * 4
+                                let p01 = y1 * bytesPerRow + x0 * 4
+                                let p11 = y1 * bytesPerRow + x1 * 4
+
+                                let outIdx = dstRowOff + x * 4
+                                dBase[outIdx]     = UInt8(max(0, min(255, Int(Float(sBase[p00]) * w00 + Float(sBase[p10]) * w10 + Float(sBase[p01]) * w01 + Float(sBase[p11]) * w11 + 0.5))))
+                                dBase[outIdx + 1] = UInt8(max(0, min(255, Int(Float(sBase[p00 + 1]) * w00 + Float(sBase[p10 + 1]) * w10 + Float(sBase[p01 + 1]) * w01 + Float(sBase[p11 + 1]) * w11 + 0.5))))
+                                dBase[outIdx + 2] = UInt8(max(0, min(255, Int(Float(sBase[p00 + 2]) * w00 + Float(sBase[p10 + 2]) * w10 + Float(sBase[p01 + 2]) * w01 + Float(sBase[p11 + 2]) * w11 + 0.5))))
+                                dBase[outIdx + 3] = UInt8(max(0, min(255, Int(Float(sBase[p00 + 3]) * w00 + Float(sBase[p10 + 3]) * w10 + Float(sBase[p01 + 3]) * w01 + Float(sBase[p11 + 3]) * w11 + 0.5))))
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        let texW = Int(extent.width.rounded())
-        let texH = Int(extent.height.rounded())
-        guard texW > 1, texH > 1 else { return nil }
-
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: texW,
-            height: texH,
-            mipmapped: false
-        )
-        desc.usage = [.shaderRead, .shaderWrite]
-        desc.storageMode = .private
-
-        guard let inTex = device.makeTexture(descriptor: desc),
-              let outTex = device.makeTexture(descriptor: desc) else {
-            return nil
+        let outCG: CGImage? = dstBytes.withUnsafeMutableBytes { rawPtr in
+            guard let ptr = rawPtr.baseAddress,
+                  let ctx = CGContext(
+                    data: ptr,
+                    width: texW,
+                    height: texH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: cs,
+                    bitmapInfo: bitmapInfo
+                  ) else { return nil }
+            return ctx.makeImage()
         }
 
-        let byteCount = dispGrid.count * MemoryLayout<SIMD2<Float>>.stride
-        guard let dispBuffer = dispGrid.withUnsafeBytes({ rawBuf -> MTLBuffer? in
-            guard let baseAddr = rawBuf.baseAddress else { return nil }
-            return device.makeBuffer(bytes: baseAddr, length: byteCount, options: .storageModeShared)
-        }) else {
-            return nil
-        }
-
-        guard let cmdBuf = queue.makeCommandBuffer() else { return nil }
-        let colorSpace = CGColorSpace(name: CGColorSpace.extendedSRGB) ?? CGColorSpaceCreateDeviceRGB()
-
-        // Step 1: Render `base` into `inTex` (CIContext uses bottom-left row 0 = bottom)
-        context.render(
-            base,
-            to: inTex,
-            commandBuffer: cmdBuf,
-            bounds: CGRect(x: 0, y: 0, width: CGFloat(texW), height: CGFloat(texH)),
-            colorSpace: colorSpace
-        )
-
-        // Step 2: Run 2D bilinear displacement compute kernel
-        guard let encoder = cmdBuf.makeComputeCommandEncoder() else { return nil }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(inTex, index: 0)
-        encoder.setTexture(outTex, index: 1)
-        encoder.setBuffer(dispBuffer, offset: 0, index: 0)
-
-        var params = WarpGridParams(
-            gridW: UInt32(gridW),
-            gridH: UInt32(gridH),
-            imgW: UInt32(texW),
-            imgH: UInt32(texH)
-        )
-        encoder.setBytes(&params, length: MemoryLayout<WarpGridParams>.stride, index: 1)
-
-        let wTG = pipeline.threadExecutionWidth
-        let hTG = max(1, pipeline.maxTotalThreadsPerThreadgroup / wTG)
-        let threadsPerGroup = MTLSize(width: wTG, height: hTG, depth: 1)
-        let threadgroups = MTLSize(
-            width: (texW + wTG - 1) / wTG,
-            height: (texH + hTG - 1) / hTG,
-            depth: 1
-        )
-        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        encoder.endEncoding()
-
-        cmdBuf.commit()
-        cmdBuf.waitUntilCompleted()
-
-        // Step 3: Wrap `outTex` back into CIImage (CIImage(mtlTexture:) also uses row 0 = bottom -> ZERO Y-flip!)
-        guard let outCI = CIImage(mtlTexture: outTex, options: [.colorSpace: colorSpace]) else {
-            return nil
-        }
-        return outCI.cropped(to: extent)
+        guard let finalCG = outCG else { return nil }
+        return CIImage(cgImage: finalCG).cropped(to: extent)
     }
 
     private func applyCropAndRotate(image: UIImage, quarters: Int, flipH: Bool, aspectIndex: Int) -> UIImage {
