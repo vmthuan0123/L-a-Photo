@@ -898,8 +898,8 @@ struct ContentView: View {
             ), range: -100...100)
             intSliderRow("Vùng sáng", value: Binding(
                 get: { (settings.highlights - 1.0) * 100.0 },
-                set: { settings.highlights = max(0.0, min(1.0, 1.0 + ($0 / 100.0))) }
-            ), range: -100...0)
+                set: { settings.highlights = max(0.0, min(2.0, 1.0 + ($0 / 100.0))) }
+            ), range: -100...100)
             intSliderRow("Vùng tối", value: Binding(
                 get: { settings.shadows * 100.0 },
                 set: { settings.shadows = $0 / 100.0 }
