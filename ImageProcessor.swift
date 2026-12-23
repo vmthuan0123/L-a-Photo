@@ -137,12 +137,14 @@ struct SubjectAnalysisResult {
     let hasPerson: Bool
     let hasFace: Bool
     let personMask: CIImage?
+    let coreMLFaceSkinMask: CIImage?        // BiSeNet 19-class neural skin+nose+neck mask (0.0 on hair/eyes/brows/lips/cloth)
     let faceFeatureExclusionMask: CIImage?  // 1.0 on skin, 0.0 on eyes/brows/lips/nostrils
     let adaptiveSkinCubeData: Data?         // Photo-calibrated skin 3D LUT centered on detected face skin
     let faces: [DetectedFaceInfo]
     let bodies: [DetectedBodyPose]
     let sceneCategory: AISceneCategory
     let sceneSummary: String
+    let aiEngineLabel: String
 
     // Convenience accessors for primary subject
     var faceRect: CGRect? { faces.first?.rect }
@@ -153,12 +155,14 @@ struct SubjectAnalysisResult {
         hasPerson: false,
         hasFace: false,
         personMask: nil,
+        coreMLFaceSkinMask: nil,
         faceFeatureExclusionMask: nil,
         adaptiveSkinCubeData: nil,
         faces: [],
         bodies: [],
         sceneCategory: .balanced,
-        sceneSummary: "Ánh sáng tự nhiên"
+        sceneSummary: "Ánh sáng tự nhiên",
+        aiEngineLabel: "Apple Vision AI"
     )
 }
 
@@ -444,6 +448,17 @@ final class ImageProcessor {
             bodies.sort { $0.verticalSpan > $1.verticalSpan }
         }
 
+        // --- C2. Open-Source Core ML Models (RMBG-1.4 Portrait Matte + BiSeNet FaceParsing 19-Class Skin) ---
+        let anySubjectDetected = hasPerson || !faces.isEmpty || !bodies.isEmpty
+        if anySubjectDetected,
+           let rmbgMask = CoreMLModelManager.shared.predictSubjectMatte(from: analysisCG, fullExtent: ext) {
+            scaledMask = rmbgMask
+            hasPerson = true
+        }
+        let coreMLFaceSkin = !faces.isEmpty
+            ? CoreMLModelManager.shared.predictFaceSkinMask(from: analysisCG, faces: faces, fullExtent: ext)
+            : nil
+
         // --- D. Face Feature Protection Mask (protects eyes, brows, lips from skin smoothing) ---
         let featureExclusionMask = buildFaceFeatureExclusionMask(faces: faces, extent: ext)
 
@@ -464,15 +479,17 @@ final class ImageProcessor {
 
         let result = SubjectAnalysisResult(
             imageExtent: ext,
-            hasPerson: hasPerson || !faces.isEmpty || !bodies.isEmpty,
+            hasPerson: anySubjectDetected,
             hasFace: !faces.isEmpty,
             personMask: scaledMask,
+            coreMLFaceSkinMask: coreMLFaceSkin,
             faceFeatureExclusionMask: featureExclusionMask,
             adaptiveSkinCubeData: adaptiveSkinCube,
             faces: faces,
             bodies: bodies,
             sceneCategory: sceneCat,
-            sceneSummary: sceneText
+            sceneSummary: sceneText,
+            aiEngineLabel: CoreMLModelManager.shared.activeEngineLabel
         )
 
         cacheLock.lock()
@@ -1573,6 +1590,16 @@ final class ImageProcessor {
             multFeat.backgroundImage = featureProtect
             if let protectedMask = multFeat.outputImage?.cropped(to: extent) {
                 combinedMask = protectedMask
+            }
+        }
+
+        // Fuse BiSeNet Core ML 19-class neural skin mask (pixel-exact face + nose + neck, zero hair/eyes/lips/clothes!)
+        if let neuralFaceSkin = subject.coreMLFaceSkinMask {
+            let lighten = CIFilter.lightenBlendMode()
+            lighten.inputImage = neuralFaceSkin
+            lighten.backgroundImage = combinedMask
+            if let fused = lighten.outputImage?.cropped(to: extent) {
+                combinedMask = fused
             }
         }
 

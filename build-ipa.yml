@@ -1,0 +1,92 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Organize flat Swift source files into Sources/
+        run: |
+          mkdir -p Sources Resources ModelsTmp
+          for f in *.swift; do
+            if [ -f "$f" ]; then
+              cp "$f" Sources/
+            fi
+          done
+          ls -la Sources/
+
+      - name: Download & Compile Open-Source Core ML Models (FaceParsing + RMBG-1.4)
+        run: |
+          set -e
+          echo "=== Downloading BiSeNet FaceParsing Core ML (MIT, 47 MB) ==="
+          curl -fL --retry 3 --retry-delay 5 \
+            -o ModelsTmp/FaceParsing.mlpackage.zip \
+            "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/faceparsing/FaceParsing.mlpackage.zip"
+          unzip -q -o ModelsTmp/FaceParsing.mlpackage.zip -d ModelsTmp/faceparsing
+          FP_PKG=$(find ModelsTmp/faceparsing -maxdepth 3 -name "*.mlpackage" | head -n 1)
+          echo "Compiling $FP_PKG -> Resources/"
+          xcrun coremlcompiler compile "$FP_PKG" Resources/
+          if [ ! -d "Resources/FaceParsing.mlmodelc" ]; then
+            COMPILED_FP=$(find Resources -maxdepth 1 -name "*.mlmodelc" | head -n 1)
+            if [ -n "$COMPILED_FP" ]; then mv "$COMPILED_FP" Resources/FaceParsing.mlmodelc; fi
+          fi
+
+          echo "=== Downloading BRIA RMBG-1.4 Core ML (38.7 MB) ==="
+          curl -fL --retry 3 --retry-delay 5 \
+            -o ModelsTmp/RMBG_1_4.mlpackage.zip \
+            "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/rmbg/RMBG_1_4.mlpackage.zip"
+          unzip -q -o ModelsTmp/RMBG_1_4.mlpackage.zip -d ModelsTmp/rmbg
+          RM_PKG=$(find ModelsTmp/rmbg -maxdepth 3 -name "*.mlpackage" | head -n 1)
+          echo "Compiling $RM_PKG -> Resources/"
+          xcrun coremlcompiler compile "$RM_PKG" Resources/
+          if [ ! -d "Resources/RMBG_1_4.mlmodelc" ]; then
+            COMPILED_RM=$(find Resources -maxdepth 1 -name "*.mlmodelc" ! -name "FaceParsing.mlmodelc" | head -n 1)
+            if [ -n "$COMPILED_RM" ]; then mv "$COMPILED_RM" Resources/RMBG_1_4.mlmodelc; fi
+          fi
+
+          echo "=== Compiled Core ML Models in Resources/ ==="
+          ls -lh Resources/
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build iOS App (Unsigned)
+        run: |
+          xcodebuild \
+            -project AutoColorInternal.xcodeproj \
+            -scheme AutoColorInternal \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
+          echo "Found app: $APP_PATH"
+          echo "Bundled Resources:"
+          ls -lh "$APP_PATH/Resources/" || true
+          cp -R "$APP_PATH" Payload/
+          zip -r AutoColorInternal-unsigned.ipa Payload
+          ls -lh AutoColorInternal-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoColorInternal-unsigned-ipa
+          path: AutoColorInternal-unsigned.ipa

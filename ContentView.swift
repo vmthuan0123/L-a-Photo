@@ -101,6 +101,7 @@ struct ContentView: View {
     @State private var aiFaceDetected: Bool = false
     @State private var lastSubjectAnalysis: SubjectAnalysisResult? = nil
     @State private var detectedSceneSummary: String = ""
+    @State private var aiEngineBadge: String = CoreMLModelManager.shared.activeEngineLabel
     @State private var showAIOverlay: Bool = false
     @State private var isShowingOriginal = false
     @State private var selectedTab: EditorTab = .presets
@@ -1669,6 +1670,7 @@ struct ContentView: View {
                 self.aiFaceDetected = subject.hasFace
                 self.lastSubjectAnalysis = subject
                 self.detectedSceneSummary = subject.sceneSummary
+                self.aiEngineBadge = subject.aiEngineLabel
             }
             if shouldAutoSave {
                 self.saveSingleRenderedToPhotos(rendered)
@@ -1724,6 +1726,7 @@ struct ContentView: View {
                 self.aiFaceDetected = subject.hasFace
                 self.lastSubjectAnalysis = subject
                 self.detectedSceneSummary = subject.sceneSummary
+                self.aiEngineBadge = subject.aiEngineLabel
             }
         }
     }
