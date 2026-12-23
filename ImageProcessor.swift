@@ -1725,7 +1725,16 @@ final class ImageProcessor {
         // --- A. NẮN DÁNG AI (100% Localized Elliptical Body Warps — NEVER smears face or background!) ---
         for body in subject.bodies {
             let j = body.joints
-            let shW = body.shoulderWidth ?? (body.hipWidth.map { $0 * 1.22 }) ?? (body.torsoHeight.map { $0 * 0.55 }) ?? (min(w, h) * 0.18)
+            let shW: CGFloat
+            if let sw = body.shoulderWidth {
+                shW = sw
+            } else if let hw = body.hipWidth {
+                shW = hw * 1.22
+            } else if let th = body.torsoHeight {
+                shW = th * 0.55
+            } else {
+                shW = min(w, h) * 0.18
+            }
             let hipW = body.hipWidth ?? (shW * 0.85)
             let torsoH = body.torsoHeight ?? (shW * 1.45)
             let spineAngle = body.torsoAngle
