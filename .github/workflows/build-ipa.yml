@@ -5,9 +5,14 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
     runs-on: macos-15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -30,46 +35,45 @@ jobs:
           path: Resources
           key: coreml-models-v1-faceparsing-rmbg14
 
-      - name: Download & Compile Open-Source Core ML Models (if not cached)
+      - name: Download & Compile Core ML Models (Only on Cache Miss)
         if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
-          echo "=== Downloading BiSeNet FaceParsing Core ML ==="
-          if curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            -o ModelsTmp/FaceParsing.mlpackage.zip \
-            "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/faceparsing/FaceParsing.mlpackage.zip"; then
+          set -e
+          if [ ! -d "Resources/FaceParsing.mlmodelc" ]; then
+            echo "=== Downloading BiSeNet FaceParsing Core ML (47 MB) ==="
+            curl -fL --connect-timeout 20 --max-time 180 --retry 4 --retry-delay 5 --retry-all-errors \
+              -o ModelsTmp/FaceParsing.mlpackage.zip \
+              "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/faceparsing/FaceParsing.mlpackage.zip"
             unzip -q -o ModelsTmp/FaceParsing.mlpackage.zip -d ModelsTmp/faceparsing
             FP_PKG=$(find ModelsTmp/faceparsing -maxdepth 3 -name "*.mlpackage" | head -n 1)
-            if [ -n "$FP_PKG" ]; then
-              xcrun coremlcompiler compile "$FP_PKG" Resources/
-              if [ ! -d "Resources/FaceParsing.mlmodelc" ]; then
-                COMPILED_FP=$(find Resources -maxdepth 1 -name "*.mlmodelc" | head -n 1)
-                if [ -n "$COMPILED_FP" ]; then mv "$COMPILED_FP" Resources/FaceParsing.mlmodelc; fi
-              fi
+            xcrun coremlcompiler compile "$FP_PKG" Resources/
+            if [ ! -d "Resources/FaceParsing.mlmodelc" ]; then
+              COMPILED_FP=$(find Resources -maxdepth 1 -name "*.mlmodelc" | head -n 1)
+              if [ -n "$COMPILED_FP" ]; then mv "$COMPILED_FP" Resources/FaceParsing.mlmodelc; fi
             fi
-          else
-            echo "Warning: FaceParsing download failed (504), app will fallback to Vision AI."
           fi
 
-          echo "=== Downloading BRIA RMBG-1.4 Core ML ==="
-          if curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            -o ModelsTmp/RMBG_1_4.mlpackage.zip \
-            "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/rmbg/RMBG_1_4.mlpackage.zip"; then
+          if [ ! -d "Resources/RMBG_1_4.mlmodelc" ]; then
+            echo "=== Downloading BRIA RMBG-1.4 Core ML (38.7 MB) ==="
+            curl -fL --connect-timeout 20 --max-time 180 --retry 4 --retry-delay 5 --retry-all-errors \
+              -o ModelsTmp/RMBG_1_4.mlpackage.zip \
+              "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/rmbg/RMBG_1_4.mlpackage.zip"
             unzip -q -o ModelsTmp/RMBG_1_4.mlpackage.zip -d ModelsTmp/rmbg
             RM_PKG=$(find ModelsTmp/rmbg -maxdepth 3 -name "*.mlpackage" | head -n 1)
-            if [ -n "$RM_PKG" ]; then
-              xcrun coremlcompiler compile "$RM_PKG" Resources/
-              if [ ! -d "Resources/RMBG_1_4.mlmodelc" ]; then
-                COMPILED_RM=$(find Resources -maxdepth 1 -name "*.mlmodelc" ! -name "FaceParsing.mlmodelc" | head -n 1)
-                if [ -n "$COMPILED_RM" ]; then mv "$COMPILED_RM" Resources/RMBG_1_4.mlmodelc; fi
-              fi
+            xcrun coremlcompiler compile "$RM_PKG" Resources/
+            if [ ! -d "Resources/RMBG_1_4.mlmodelc" ]; then
+              COMPILED_RM=$(find Resources -maxdepth 1 -name "*.mlmodelc" ! -name "FaceParsing.mlmodelc" | head -n 1)
+              if [ -n "$COMPILED_RM" ]; then mv "$COMPILED_RM" Resources/RMBG_1_4.mlmodelc; fi
             fi
-          else
-            echo "Warning: RMBG-1.4 download failed (504), app will fallback to Vision AI."
           fi
 
           ls -lh Resources/
 
-      - name: Install XcodeGen
+      - name: Install XcodeGen (Fast - No Brew Auto-Update)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: brew install xcodegen
 
       - name: Generate Xcode Project
@@ -88,14 +92,13 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package Unsigned IPA
+      - name: Package Unsigned IPA (Fast Zip)
         run: |
           mkdir -p Payload
           APP_PATH=$(find build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
           echo "Found app: $APP_PATH"
-          ls -lh "$APP_PATH/Resources/" || true
           cp -R "$APP_PATH" Payload/
-          zip -r AutoColorInternal-unsigned.ipa Payload
+          zip -1 -q -r AutoColorInternal-unsigned.ipa Payload
           ls -lh AutoColorInternal-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
@@ -103,3 +106,4 @@ jobs:
         with:
           name: AutoColorInternal-unsigned-ipa
           path: AutoColorInternal-unsigned.ipa
+          compression-level: 0
