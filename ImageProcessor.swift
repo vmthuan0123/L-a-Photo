@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import CoreVideo
+import Metal
 import UIKit
 import Vision
 
@@ -22,12 +23,8 @@ struct DetectedFaceInfo {
     var noseCenter: CGPoint? { Self.centroid(nose) ?? Self.centroid(noseCrest) }
     var mouthCenter: CGPoint? { Self.centroid(outerLips) }
 
-    var mouthLeftCorner: CGPoint? {
-        outerLips.min(by: { $0.x < $1.x })
-    }
-    var mouthRightCorner: CGPoint? {
-        outerLips.max(by: { $0.x < $1.x })
-    }
+    var mouthLeftCorner: CGPoint? { outerLips.min(by: { $0.x < $1.x }) }
+    var mouthRightCorner: CGPoint? { outerLips.max(by: { $0.x < $1.x }) }
 
     var eyeDistance: CGFloat {
         if let l = leftEyeCenter, let r = rightEyeCenter {
@@ -85,7 +82,6 @@ struct DetectedBodyPose {
         return d > 16 ? d : nil
     }
 
-    /// Spine angle in radians (from hip toward shoulder)
     var torsoAngle: CGFloat {
         if let top = midShoulder, let bot = midHip {
             return atan2(top.y - bot.y, top.x - bot.x)
@@ -93,7 +89,6 @@ struct DetectedBodyPose {
         return .pi / 2.0
     }
 
-    /// True anatomical waist center (42% up from hips to shoulders)
     var waistCenter: CGPoint? {
         guard let top = midShoulder, let bot = midHip else { return nil }
         return CGPoint(
@@ -102,7 +97,6 @@ struct DetectedBodyPose {
         )
     }
 
-    /// True chest center (28% down from shoulders to hips)
     var chestCenter: CGPoint? {
         guard let top = midShoulder, let bot = midHip else { return nil }
         return CGPoint(
@@ -111,7 +105,6 @@ struct DetectedBodyPose {
         )
     }
 
-    /// Approximate body bounding height to sort primary subject first
     var verticalSpan: CGFloat {
         let ys = joints.values.map { $0.y }
         guard let minY = ys.min(), let maxY = ys.max() else { return 0 }
@@ -137,16 +130,15 @@ struct SubjectAnalysisResult {
     let hasPerson: Bool
     let hasFace: Bool
     let personMask: CIImage?
-    let coreMLFaceSkinMask: CIImage?        // BiSeNet 19-class neural skin+nose+neck mask (0.0 on hair/eyes/brows/lips/cloth)
-    let faceFeatureExclusionMask: CIImage?  // 1.0 on skin, 0.0 on eyes/brows/lips/nostrils
-    let adaptiveSkinCubeData: Data?         // Photo-calibrated skin 3D LUT centered on detected face skin
+    let coreMLFaceSkinMask: CIImage?
+    let faceFeatureExclusionMask: CIImage?
+    let adaptiveSkinCubeData: Data?
     let faces: [DetectedFaceInfo]
     let bodies: [DetectedBodyPose]
     let sceneCategory: AISceneCategory
     let sceneSummary: String
     let aiEngineLabel: String
 
-    // Convenience accessors for primary subject
     var faceRect: CGRect? { faces.first?.rect }
     var joints: [String: CGPoint] { bodies.first?.joints ?? [:] }
 
@@ -172,26 +164,50 @@ final class ImageProcessor {
     private let defaultSkinCubeData: Data
     private let skinCubeDim: Int = 16
 
-    // Cache AI analysis per image instance for instant slider response
+    // Cache AI analysis per image instance so real-time slider dragging never re-runs Vision/CoreML
     private var cachedMaskKey: ObjectIdentifier?
     private var cachedAnalysis: SubjectAnalysisResult?
     private let cacheLock = NSLock()
 
     private init() {
-        self.context = CIContext(options: [
-            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedSRGB) as Any
-        ])
+        let options: [CIContextOption: Any] = [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedSRGB) as Any,
+            .cacheIntermediates: false
+        ]
+        if let mtlDevice = MTLCreateSystemDefaultDevice() {
+            self.context = CIContext(mtlDevice: mtlDevice, options: options)
+        } else {
+            self.context = CIContext(options: options)
+        }
         self.defaultSkinCubeData = ImageProcessor.buildSkinToneMaskCube(
             dimension: 16,
             centerCb: 105.0,
             centerCr: 152.0,
-            cbRadius: 24.0,
-            crRadius: 24.0,
+            cbRadius: 23.0,
+            crRadius: 23.0,
             minY: 34.0
         )
     }
 
-    // MARK: - Normalized Zero-Origin CIImage (Eliminates EXIF rotation / offset drift!)
+    // MARK: - Fast Real-Time Preview Proxy Generator (1280px upright UIImage)
+
+    func makePreviewProxy(from image: UIImage, maxSide: CGFloat = 1280.0) -> UIImage {
+        guard let oriented = normalizedCIImage(from: image) else { return image }
+        let ext = oriented.extent
+        let longest = max(ext.width, ext.height)
+        guard longest > maxSide else {
+            if let cg = context.createCGImage(oriented, from: ext) {
+                return UIImage(cgImage: cg)
+            }
+            return image
+        }
+        let scale = maxSide / longest
+        let scaled = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return image }
+        return UIImage(cgImage: cg)
+    }
+
+    // MARK: - Normalized Zero-Origin CIImage
 
     private func normalizedCIImage(from image: UIImage) -> CIImage? {
         guard let baseCI = CIImage(image: image) else { return nil }
@@ -230,7 +246,6 @@ final class ImageProcessor {
                     let cb = 128.0 - 0.168736 * r255 - 0.331264 * g255 + 0.5 * b255
                     let cr = 128.0 + 0.5 * r255 - 0.418688 * g255 - 0.081312 * b255
 
-                    // Elliptical soft-falloff distance in Cb-Cr chroma plane
                     let dCb = (cb - centerCb) / max(8.0, cbRadius)
                     let dCr = (cr - centerCr) / max(8.0, crRadius)
                     let dist = sqrt(dCb * dCb + dCr * dCr)
@@ -245,7 +260,6 @@ final class ImageProcessor {
                     }
 
                     let yScore = smoothRange(y, low: minY, high: 248.0, edge: 18.0)
-                    // Reject pure green/blue spills and very gray hair/clothing
                     let warmScore: Float = (r255 >= g255 - 10.0 && r255 >= b255 - 6.0) ? 1.0 : 0.0
 
                     let maskVal = max(0.0, min(1.0, chromaScore * yScore * warmScore))
@@ -266,7 +280,17 @@ final class ImageProcessor {
         return ((high + edge) - x) / edge
     }
 
-    // MARK: - High-Precision On-Device Vision AI Analysis
+    // MARK: - Cached Subject Analysis
+
+    func cachedSubjectAnalysis(for image: UIImage) -> SubjectAnalysisResult? {
+        let key = ObjectIdentifier(image)
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if cachedMaskKey == key {
+            return cachedAnalysis
+        }
+        return nil
+    }
 
     func analyzeSubject(for image: UIImage) -> SubjectAnalysisResult {
         let key = ObjectIdentifier(image)
@@ -283,8 +307,7 @@ final class ImageProcessor {
         let ext = oriented.extent
         guard ext.width > 8, ext.height > 8 else { return .empty }
 
-        // Render a clean upright CGImage (max 1600px) so Vision has 100% consistent zero-origin upright pixels
-        let analysisMaxSide: CGFloat = 1600.0
+        let analysisMaxSide: CGFloat = 1280.0
         let analysisScale = max(ext.width, ext.height) > analysisMaxSide
             ? (analysisMaxSide / max(ext.width, ext.height))
             : 1.0
@@ -296,27 +319,21 @@ final class ImageProcessor {
             return .empty
         }
 
-        // 1. High-accuracy Person Segmentation (.accurate!)
         let segRequest = VNGeneratePersonSegmentationRequest()
         segRequest.qualityLevel = .accurate
         segRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8
 
-        // 2. 76-point Face Landmarks (Revision 3)
         let faceRequest = VNDetectFaceLandmarksRequest()
         faceRequest.revision = VNDetectFaceLandmarksRequestRevision3
         faceRequest.constellation = .constellation76Points
 
-        // 3. Multi-person Human Body Pose
         let poseRequest = VNDetectHumanBodyPoseRequest()
-
-        // 4. Built-in 1,300+ Scene & Environment Classifier
         let classifyRequest = VNClassifyImageRequest()
 
         let handler = VNImageRequestHandler(cgImage: analysisCG, orientation: .up, options: [:])
         do {
             try handler.perform([segRequest, faceRequest, poseRequest, classifyRequest])
         } catch {
-            // Fallback: try without classifyRequest if older OS rejects it
             do {
                 try handler.perform([segRequest, faceRequest, poseRequest])
             } catch {
@@ -324,7 +341,7 @@ final class ImageProcessor {
             }
         }
 
-        // --- A. Person Segmentation Mask (mapped 1:1 to full-res `ext`) ---
+        // --- A. Person Segmentation Mask ---
         var scaledMask: CIImage? = nil
         var hasPerson = false
         if let obs = segRequest.results?.first {
@@ -357,7 +374,7 @@ final class ImageProcessor {
             }
         }
 
-        // --- B. All Detected Faces with 76-Point Landmarks (sorted largest first) ---
+        // --- B. 76-Point Face Landmarks ---
         var faces: [DetectedFaceInfo] = []
         if let faceResults = faceRequest.results {
             let sortedFaces = faceResults.sorted {
@@ -406,7 +423,7 @@ final class ImageProcessor {
             }
         }
 
-        // --- C. All Detected Human Body Poses (strict confidence >= 0.30, sorted largest first) ---
+        // --- C. Multi-Person Body Pose ---
         var bodies: [DetectedBodyPose] = []
         if let poseResults = poseRequest.results {
             let mapKeys: [(VNHumanBodyPoseObservation.JointName, String)] = [
@@ -448,7 +465,7 @@ final class ImageProcessor {
             bodies.sort { $0.verticalSpan > $1.verticalSpan }
         }
 
-        // --- C2. Open-Source Core ML Models (RMBG-1.4 Portrait Matte + BiSeNet FaceParsing 19-Class Skin) ---
+        // --- C2. Open-Source Core ML Models (RMBG-1.4 Portrait Matte + BiSeNet FaceParsing) ---
         let anySubjectDetected = hasPerson || !faces.isEmpty || !bodies.isEmpty
         if anySubjectDetected,
            let rmbgMask = CoreMLModelManager.shared.predictSubjectMatte(from: analysisCG, fullExtent: ext) {
@@ -459,13 +476,13 @@ final class ImageProcessor {
             ? CoreMLModelManager.shared.predictFaceSkinMask(from: analysisCG, faces: faces, fullExtent: ext)
             : nil
 
-        // --- D. Face Feature Protection Mask (protects eyes, brows, lips from skin smoothing) ---
+        // --- D. Face Feature Protection Mask ---
         let featureExclusionMask = buildFaceFeatureExclusionMask(faces: faces, extent: ext)
 
-        // --- E. Photo-Calibrated Adaptive Skin 3D LUT (sampled from detected face cheeks/forehead) ---
+        // --- E. Photo-Calibrated Adaptive Skin LUT ---
         let adaptiveSkinCube = buildAdaptiveSkinCube(orientedImage: oriented, faces: faces)
 
-        // --- F. Scene & Environment Classification (Vision Classifier + Photometric cues) ---
+        // --- F. Scene & Environment Classification ---
         let sceneTags = (classifyRequest.results ?? [])
             .filter { $0.confidence >= 0.12 }
             .prefix(25)
@@ -499,7 +516,6 @@ final class ImageProcessor {
         return result
     }
 
-    /// Rasterize a white mask (1.0) with soft black (0.0) holes over eyes, eyebrows, and lips so they remain 100% sharp!
     private func buildFaceFeatureExclusionMask(faces: [DetectedFaceInfo], extent: CGRect) -> CIImage? {
         guard !faces.isEmpty, extent.width > 8, extent.height > 8 else { return nil }
         let maxSide: CGFloat = 512.0
@@ -518,11 +534,9 @@ final class ImageProcessor {
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return nil }
 
-        // Fill white (keep skin retouching everywhere by default)
         cgCtx.setFillColor(gray: 1.0, alpha: 1.0)
         cgCtx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
-        // Draw black over eyes, eyebrows, lips (in CGContext bottom-left coordinates, matching CIImage!)
         cgCtx.setFillColor(gray: 0.0, alpha: 1.0)
         cgCtx.setStrokeColor(gray: 0.0, alpha: 1.0)
 
@@ -561,11 +575,11 @@ final class ImageProcessor {
         }
 
         for face in faces {
-            fillPolygon(face.leftEye, padScale: 1.38)
-            fillPolygon(face.rightEye, padScale: 1.38)
-            fillPolygon(face.outerLips, padScale: 1.18)
-            strokeBand(face.leftEyebrow, width: face.rect.height * 0.065)
-            strokeBand(face.rightEyebrow, width: face.rect.height * 0.065)
+            fillPolygon(face.leftEye, padScale: 1.45)
+            fillPolygon(face.rightEye, padScale: 1.45)
+            fillPolygon(face.outerLips, padScale: 1.20)
+            strokeBand(face.leftEyebrow, width: face.rect.height * 0.075)
+            strokeBand(face.rightEyebrow, width: face.rect.height * 0.075)
         }
 
         guard let maskCG = cgCtx.makeImage() else { return nil }
@@ -576,20 +590,17 @@ final class ImageProcessor {
             ))
             .cropped(to: extent)
 
-        // Soft feather so eye/lip boundaries blend imperceptibly
         let blur = CIFilter.gaussianBlur()
         blur.inputImage = maskCI.clampedToExtent()
-        blur.radius = Float(max(2.0, min(extent.width, extent.height) * 0.004))
+        blur.radius = Float(max(1.5, min(extent.width, extent.height) * 0.0035))
         return blur.outputImage?.cropped(to: extent) ?? maskCI
     }
 
-    /// Sample true skin color from the detected face's cheeks & forehead to build a lighting-adaptive skin LUT!
     private func buildAdaptiveSkinCube(orientedImage: CIImage, faces: [DetectedFaceInfo]) -> Data? {
         guard let primary = faces.first else { return nil }
         let fr = primary.rect
         let ext = orientedImage.extent
 
-        // Sample 3 reliable skin patches: left cheek, right cheek, forehead
         let sampleRects: [CGRect] = [
             CGRect(x: fr.minX + fr.width * 0.18, y: fr.minY + fr.height * 0.36, width: fr.width * 0.18, height: fr.height * 0.16),
             CGRect(x: fr.minX + fr.width * 0.64, y: fr.minY + fr.height * 0.36, width: fr.width * 0.18, height: fr.height * 0.16),
@@ -619,7 +630,6 @@ final class ImageProcessor {
                 let b = Float(px[2])
                 let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
                 let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
-                // Sanity-check that sampled patch is within plausible human skin under varied lighting
                 if cb >= 68 && cb <= 136 && cr >= 124 && cr <= 186 {
                     cbSamples.append(cb)
                     crSamples.append(cr)
@@ -631,7 +641,6 @@ final class ImageProcessor {
         let meanCb = cbSamples.reduce(0, +) / Float(cbSamples.count)
         let meanCr = crSamples.reduce(0, +) / Float(crSamples.count)
 
-        // Tighter elliptical radius around this person's real skin chromaticity = dramatically fewer false positives!
         return ImageProcessor.buildSkinToneMaskCube(
             dimension: skinCubeDim,
             centerCb: meanCb,
@@ -642,7 +651,7 @@ final class ImageProcessor {
         )
     }
 
-    // MARK: - Scene & Lighting Classification (Environment + Subject Photometrics)
+    // MARK: - Scene & Lighting Classification
 
     private func classifySceneAndLighting(
         oriented: CIImage,
@@ -753,7 +762,7 @@ final class ImageProcessor {
         return (min(1.0, mr / cov), min(1.0, mg / cov), min(1.0, mb / cov))
     }
 
-    // MARK: - AI Tự động chuẩn hóa (Scene + Subject + Face Skin Photometric Engine)
+    // MARK: - AI Tự động chuẩn hóa
 
     func computeAIAutoColor(for image: UIImage, baseSettings: ColorSettings) -> (ColorSettings, String) {
         guard let oriented = normalizedCIImage(from: image) else {
@@ -767,7 +776,6 @@ final class ImageProcessor {
         let small = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let smallExtent = small.extent
 
-        // 1. Measure Overall, Subject, Background, and Face Skin photometrics separately
         let (avgR, avgG, avgB) = measureAverageRGB(in: small, extent: smallExtent)
         let overallLuma = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB
 
@@ -786,7 +794,6 @@ final class ImageProcessor {
             }
         }
 
-        // Measure face luminance & skin cast if a face is present
         var faceLuma: Double? = nil
         var faceRGB: (Double, Double, Double)? = nil
         if let fr = subject.faces.first?.rect {
@@ -803,7 +810,6 @@ final class ImageProcessor {
             }
         }
 
-        // 2. Measure 64-bin luminance histogram for dynamic range
         var histData = [Float](repeating: 0, count: 64 * 4)
         if let histFilter = CIFilter(name: "CIAreaHistogram", parameters: [
             kCIInputImageKey: small,
@@ -850,8 +856,6 @@ final class ImageProcessor {
 
         var next = baseSettings
         next.isBlackAndWhite = false
-
-        // Reset regional AI before applying fresh scene recipe
         next.aiSubjectExposure = 0.0
         next.aiSubjectContrast = 0.0
         next.aiSubjectTemp = 0.0
@@ -861,7 +865,6 @@ final class ImageProcessor {
         next.aiBgTemp = 0.0
         next.aiBgSat = 0.0
 
-        // Target luminance prioritizes face -> subject -> overall
         let anchorLuma: Double
         if let fl = faceLuma {
             anchorLuma = fl * 0.55 + subLuma * 0.25 + overallLuma * 0.20
@@ -871,18 +874,14 @@ final class ImageProcessor {
             anchorLuma = overallLuma
         }
 
-        // Base conservative WB (never over-corrects scene mood!)
         let rbDiff = avgB - avgR
         let gExcess = avgG - (avgR + avgB) * 0.5
         var tempAdj = max(-20.0, min(20.0, rbDiff * 85.0))
         var tintAdj = max(-12.0, min(12.0, gExcess * 65.0))
 
-        // 3. Apply Scene-Specific + Subject-Aware Color Science
         switch subject.sceneCategory {
         case .backlit:
-            // Rescue dark subject while keeping bright sky / background rich
-            let desired = 0.52
-            next.exposure = max(-0.25, min(0.55, (desired - overallLuma) * 1.1))
+            next.exposure = max(-0.25, min(0.55, (0.52 - overallLuma) * 1.1))
             next.highlights = 0.72
             next.shadows = 0.36
             next.contrast = 1.06
@@ -899,9 +898,7 @@ final class ImageProcessor {
             next.tint = max(-8.0, min(8.0, tintAdj * 0.5))
 
         case .outdoorFoliage:
-            // NEVER let green foliage trigger heavy magenta tint! Anchor WB on skin/neutral instead.
-            let desired = 0.50
-            next.exposure = max(-0.45, min(0.65, (desired - anchorLuma) * 1.55))
+            next.exposure = max(-0.45, min(0.65, (0.50 - anchorLuma) * 1.55))
             next.highlights = p95 > 0.88 ? 0.80 : 0.90
             next.shadows = p05 < 0.12 ? 0.26 : 0.14
             next.contrast = dynamicSpan < 0.62 ? 1.12 : 1.05
@@ -909,7 +906,6 @@ final class ImageProcessor {
             next.dehaze = dynamicSpan < 0.62 ? 14.0 : 5.0
             next.vibrance = 0.16
             next.saturation = 1.00
-            // Ignore green-foliage tint bias; only neutralize subtle green bounce on face
             if let fRGB = faceRGB {
                 let skinGreenBounce = fRGB.1 - (fRGB.0 * 0.76 + fRGB.2 * 0.24)
                 tintAdj = max(-6.0, min(10.0, skinGreenBounce * 70.0))
@@ -925,9 +921,7 @@ final class ImageProcessor {
             }
 
         case .goldenHour:
-            // Preserve warm golden sunset mood — do NOT cool it into cyan!
-            let desired = 0.49
-            next.exposure = max(-0.40, min(0.65, (desired - anchorLuma) * 1.45))
+            next.exposure = max(-0.40, min(0.65, (0.49 - anchorLuma) * 1.45))
             next.highlights = 0.78
             next.shadows = 0.28
             next.contrast = 1.07
@@ -939,12 +933,11 @@ final class ImageProcessor {
             next.tint = max(-5.0, min(8.0, tintAdj * 0.40))
             if subject.hasPerson {
                 next.aiSubjectExposure = subLuma < 0.44 ? min(24.0, (0.48 - subLuma) * 90.0) : 4.0
-                next.aiSubjectTemp = -4.0 // Keep skin clean & luminous against golden light
+                next.aiSubjectTemp = -4.0
             }
 
         case .outdoorBright:
-            let desired = 0.50
-            next.exposure = max(-0.60, min(0.35, (desired - anchorLuma) * 1.45))
+            next.exposure = max(-0.60, min(0.35, (0.50 - anchorLuma) * 1.45))
             next.highlights = 0.74
             next.shadows = 0.24
             next.contrast = 1.04
@@ -956,8 +949,7 @@ final class ImageProcessor {
             next.tint = max(-8.0, min(8.0, tintAdj * 0.55))
 
         case .outdoorSoft:
-            let desired = 0.51
-            next.exposure = max(-0.40, min(0.70, (desired - anchorLuma) * 1.60))
+            next.exposure = max(-0.40, min(0.70, (0.51 - anchorLuma) * 1.60))
             next.highlights = 0.88
             next.shadows = 0.18
             next.contrast = dynamicSpan < 0.65 ? 1.14 : 1.06
@@ -965,13 +957,11 @@ final class ImageProcessor {
             next.dehaze = dynamicSpan < 0.65 ? 16.0 : 6.0
             next.vibrance = 0.20
             next.saturation = 1.03
-            next.temperature = max(-10.0, min(18.0, tempAdj * 0.70 + 4.0)) // Slight healthy warmth on overcast skin
+            next.temperature = max(-10.0, min(18.0, tempAdj * 0.70 + 4.0))
             next.tint = max(-8.0, min(8.0, tintAdj * 0.55))
 
         case .indoorWarm:
-            // Gently neutralize heavy tungsten orange on skin while keeping warm cozy ambiance
-            let desired = 0.48
-            next.exposure = max(-0.35, min(0.75, (desired - anchorLuma) * 1.65))
+            next.exposure = max(-0.35, min(0.75, (0.48 - anchorLuma) * 1.65))
             next.highlights = 0.84
             next.shadows = 0.26
             next.contrast = 1.06
@@ -983,13 +973,12 @@ final class ImageProcessor {
             next.tint = max(-8.0, min(10.0, tintAdj * 0.55))
             next.detailNoiseReduce = 10.0
             if subject.hasPerson {
-                next.aiSubjectTemp = -8.0 // Cleaner, less yellow skin indoors
+                next.aiSubjectTemp = -8.0
                 next.aiSubjectExposure = subLuma < 0.45 ? min(18.0, (0.48 - subLuma) * 75.0) : 0.0
             }
 
         case .indoorNeutral:
-            let desired = 0.49
-            next.exposure = max(-0.40, min(0.70, (desired - anchorLuma) * 1.60))
+            next.exposure = max(-0.40, min(0.70, (0.49 - anchorLuma) * 1.60))
             next.highlights = 0.86
             next.shadows = 0.22
             next.contrast = 1.06
@@ -1002,8 +991,7 @@ final class ImageProcessor {
             next.detailNoiseReduce = 8.0
 
         case .nightLowLight:
-            let desired = 0.36
-            next.exposure = max(-0.15, min(0.85, (desired - anchorLuma) * 1.55))
+            next.exposure = max(-0.15, min(0.85, (0.36 - anchorLuma) * 1.55))
             next.highlights = 0.78
             next.shadows = 0.34
             next.contrast = 1.05
@@ -1019,8 +1007,7 @@ final class ImageProcessor {
             }
 
         case .studioClean:
-            let desired = 0.53
-            next.exposure = max(-0.45, min(0.55, (desired - anchorLuma) * 1.40))
+            next.exposure = max(-0.45, min(0.55, (0.53 - anchorLuma) * 1.40))
             next.highlights = 0.88
             next.shadows = 0.14
             next.contrast = 1.08
@@ -1032,8 +1019,7 @@ final class ImageProcessor {
             next.tint = max(-8.0, min(8.0, tintAdj * 0.55))
 
         case .balanced:
-            let desired = 0.50
-            next.exposure = max(-0.55, min(0.75, (desired - anchorLuma) * 1.60))
+            next.exposure = max(-0.55, min(0.75, (0.50 - anchorLuma) * 1.60))
             next.highlights = p95 > 0.90 ? 0.82 : 0.92
             next.shadows = p05 < 0.12 ? 0.25 : 0.12
             next.contrast = dynamicSpan < 0.65 ? min(1.18, 1.0 + (0.68 - dynamicSpan) * 0.42) : 1.05
@@ -1052,9 +1038,14 @@ final class ImageProcessor {
         return (next, subject.sceneSummary)
     }
 
-    // MARK: - Main Render Pipeline
+    // MARK: - Main Render Pipeline (Supports Instant 60fps Preview & Full-Res Export)
 
-    func render(image: UIImage, settings: ColorSettings, lut: CubeLUTData?) -> (UIImage, SubjectAnalysisResult) {
+    func render(
+        image: UIImage,
+        settings: ColorSettings,
+        lut: CubeLUTData?,
+        allowAnalysis: Bool = true
+    ) -> (UIImage, SubjectAnalysisResult) {
         guard let oriented = normalizedCIImage(from: image) else {
             return (image, .empty)
         }
@@ -1062,7 +1053,7 @@ final class ImageProcessor {
         let extent = oriented.extent
         let resScale = Float(max(extent.width, extent.height) / 1000.0)
 
-        // MARK: - 1. Chỉnh màu & ánh sáng tổng thể
+        // MARK: - 1. Chỉnh màu & ánh sáng tổng thể (GPU instant)
         if abs(settings.exposure) > 0.001 {
             let filter = CIFilter.exposureAdjust()
             filter.inputImage = current
@@ -1104,7 +1095,6 @@ final class ImageProcessor {
             if let out = filter.outputImage { current = out }
         }
 
-        // Điểm trắng, Điểm đen & Đường cong (Tone Curve)
         if abs(settings.whites) > 0.5 || abs(settings.blacks) > 0.5 ||
            abs(settings.curveHighlights) > 0.5 || abs(settings.curveMidtones) > 0.5 || abs(settings.curveShadows) > 0.5 {
             let curve = CIFilter.toneCurve()
@@ -1123,7 +1113,6 @@ final class ImageProcessor {
             if let out = curve.outputImage { current = out }
         }
 
-        // Khử mờ (Dehaze)
         if abs(settings.dehaze) > 0.5 {
             let d = Float(settings.dehaze / 100.0)
             let cc = CIFilter.colorControls()
@@ -1138,7 +1127,6 @@ final class ImageProcessor {
             if let out = gamma.outputImage { current = out }
         }
 
-        // Texture (chi tiết nhỏ) & Clarity (tương phản cục bộ vùng trung)
         if abs(settings.texture) > 0.5 {
             if settings.texture > 0 {
                 let usm = CIFilter.unsharpMask()
@@ -1176,7 +1164,6 @@ final class ImageProcessor {
             }
         }
 
-        // Đen trắng (B&W)
         if settings.isBlackAndWhite {
             let bw = CIFilter.colorControls()
             bw.inputImage = current
@@ -1204,8 +1191,17 @@ final class ImageProcessor {
             }
         }
 
-        // MARK: - 3. AI Theo vùng (Chủ thể vs Hậu cảnh) & AI Chỉnh da Frequency Separation tự nhiên
-        let subjectInfo = analyzeSubject(for: image)
+        // MARK: - 3. AI Regional, Skin & Reshape (uses cached analysis for instant 60fps!)
+        let needsAI = settings.hasAnyRegionalAIAdjustment || settings.hasAnySkinAdjustment || settings.hasAnyReshapeAdjustment
+        let subjectInfo: SubjectAnalysisResult
+        if let cached = cachedSubjectAnalysis(for: image) {
+            subjectInfo = cached
+        } else if needsAI || allowAnalysis {
+            subjectInfo = analyzeSubject(for: image)
+        } else {
+            subjectInfo = .empty
+        }
+
         if settings.hasAnyRegionalAIAdjustment, let personMask = subjectInfo.personMask {
             current = applyAIRegionalGrading(
                 base: current,
@@ -1215,6 +1211,7 @@ final class ImageProcessor {
                 settings: settings
             )
         }
+
         if settings.hasAnySkinAdjustment, let personMask = subjectInfo.personMask {
             current = applyAISubjectSkinRetouch(
                 base: current,
@@ -1226,9 +1223,9 @@ final class ImageProcessor {
             )
         }
 
-        // MARK: - 4. Nắn dáng AI chính xác theo xương & 76 điểm mặt + Cọ nắn tay + Giữ nền
+        // MARK: - 4. Localized 2D Smooth Displacement Mesh Reshape (Zero Stripes, Zero Aspect-Ratio Squash!)
         if settings.hasAnyReshapeAdjustment {
-            current = applyAIBodyAndFaceReshape(
+            current = applyLocalizedDisplacementReshape(
                 base: current,
                 extent: extent,
                 subject: subjectInfo,
@@ -1236,7 +1233,7 @@ final class ImageProcessor {
             )
         }
 
-        // MARK: - 4b. Chi tiết (Nét, Khử nhiễu) & Hiệu ứng (Vignette, Hạt phim)
+        // MARK: - 5. Chi tiết & Hiệu ứng
         if settings.detailNoiseReduce > 0.5 {
             let nr = CIFilter.noiseReduction()
             nr.inputImage = current
@@ -1286,27 +1283,6 @@ final class ImageProcessor {
         }
         var finalImage = UIImage(cgImage: cgImage)
 
-        // Geometric whole-body slim & AI hip-anchored leg stretch
-        if settings.reshapeEnabled && (abs(settings.bodySlim) > 0.5 || abs(settings.legStretch) > 0.5) {
-            // Auto-anchor leg stretch split line to the AI-detected hip/pelvis Y if available!
-            var smartLegSplit = settings.legLinePosition
-            if let primaryBody = subjectInfo.bodies.first,
-               let hipPt = primaryBody.midHip,
-               extent.height > 10 {
-                // Convert CIImage bottom-left Y to UIKit top-left ratio
-                let hipTopRatio = Double(1.0 - (hipPt.y / extent.height))
-                if hipTopRatio >= 0.30 && hipTopRatio <= 0.85 {
-                    smartLegSplit = hipTopRatio
-                }
-            }
-            finalImage = applyGeometricBodyReshape(
-                image: finalImage,
-                bodySlim: settings.bodySlim / 100.0,
-                legStretch: settings.legStretch / 100.0,
-                legLinePosition: smartLegSplit
-            )
-        }
-
         if settings.rotationQuarters % 4 != 0 || settings.flipHorizontal || settings.cropAspectIndex != 0 {
             finalImage = applyCropAndRotate(
                 image: finalImage,
@@ -1331,10 +1307,9 @@ final class ImageProcessor {
         var result = base
         let softMaskFilter = CIFilter.gaussianBlur()
         softMaskFilter.inputImage = personMask.clampedToExtent()
-        softMaskFilter.radius = max(1.8, resScale * 3.8)
+        softMaskFilter.radius = max(1.8, resScale * 3.5)
         let subjectMask = softMaskFilter.outputImage?.cropped(to: extent) ?? personMask
 
-        // 1. Chủ thể (AI Subject)
         if abs(settings.aiSubjectExposure) > 0.5 || abs(settings.aiSubjectContrast) > 0.5 ||
            abs(settings.aiSubjectTemp) > 0.5 || abs(settings.aiSubjectSat) > 0.5 {
             var sub = result
@@ -1365,7 +1340,6 @@ final class ImageProcessor {
             if let out = blend.outputImage?.cropped(to: extent) { result = out }
         }
 
-        // 2. Hậu cảnh / Nền (AI Background)
         if abs(settings.aiBgExposure) > 0.5 || abs(settings.aiBgContrast) > 0.5 ||
            abs(settings.aiBgTemp) > 0.5 || abs(settings.aiBgSat) > 0.5 {
             var bg = result
@@ -1403,7 +1377,7 @@ final class ImageProcessor {
         return result
     }
 
-    // MARK: - True Frequency Separation AI Skin Retouching (Natural, Luminous, Pore-Preserving!)
+    // MARK: - Crisp, Pore-Preserving, Luminous Natural Skin Retouching (Zero Plastic Blur!)
 
     private func applyAISubjectSkinRetouch(
         base: CIImage,
@@ -1416,157 +1390,133 @@ final class ImageProcessor {
         let master = Float(max(0.0, min(1.0, settings.skinMasterLevel / 100.0)))
         var skin = base
 
-        // 1. Extract High-Frequency Real Pore/Micro-Texture Layer BEFORE smoothing!
-        //    In extendedSRGB float space: highFreq = base - gaussianBlur(base, poreRadius)
-        let poreRadius = max(1.1, resScale * 1.8)
-        let poreBlur = CIFilter.gaussianBlur()
-        poreBlur.inputImage = base.clampedToExtent()
-        poreBlur.radius = poreRadius
-        let lowForPore = poreBlur.outputImage?.cropped(to: extent)
-
-        var highFreqTexture: CIImage? = nil
-        if let lowBase = lowForPore {
-            let negMatrix = CIFilter.colorMatrix()
-            negMatrix.inputImage = lowBase
-            negMatrix.rVector = CIVector(x: -1, y: 0, z: 0, w: 0)
-            negMatrix.gVector = CIVector(x: 0, y: -1, z: 0, w: 0)
-            negMatrix.bVector = CIVector(x: 0, y: 0, z: -1, w: 0)
-            negMatrix.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-            if let negLow = negMatrix.outputImage {
-                let addDiff = CIFilter.additionCompositing()
-                addDiff.inputImage = base
-                addDiff.backgroundImage = negLow
-                highFreqTexture = addDiff.outputImage?.cropped(to: extent)
-            }
-        }
-
-        // 2. Edge-Preserving Low-Frequency Smoothing (removes blemishes & uneven blotches without waxy plastic edges)
-        let midAmount = max(0.0, min(1.0, Float((settings.skinSmooth * 0.80 + max(0, settings.skinMidBand) * 0.70) / 100.0)))
-        if midAmount > 0.01 {
-            // Edge-preserving noise reduction first to keep jawline/nose bridge/clothing edges crisp
+        // 1. Edge-Preserving Blemish & Blotch Evening (preserves real facial edges & never turns skin muddy!)
+        let smoothNorm = max(0.0, min(1.0, Float((settings.skinSmooth * 0.75 + max(0, settings.skinMidBand) * 0.65) / 100.0)))
+        if smoothNorm > 0.01 {
+            // CINoiseReduction smooths flat blotches/acne while keeping high-contrast edges (eyebrows, nostrils, jaw) sharp!
             let edgeNR = CIFilter.noiseReduction()
             edgeNR.inputImage = skin
-            edgeNR.noiseLevel = 0.02 + midAmount * 0.055
-            edgeNR.sharpness = 0.35
+            edgeNR.noiseLevel = 0.015 + smoothNorm * 0.045
+            edgeNR.sharpness = 0.55
             let nrOut = edgeNR.outputImage ?? skin
 
+            // Subtle mid-radius evening capped at 0.36 max blend so real skin grain is NEVER erased!
             let blurMid = CIFilter.gaussianBlur()
             blurMid.inputImage = nrOut.clampedToExtent()
-            blurMid.radius = max(1.6, resScale * (2.6 + midAmount * 5.8))
+            blurMid.radius = max(1.2, resScale * (1.8 + smoothNorm * 3.4))
             if let blurredMid = blurMid.outputImage?.cropped(to: extent) {
                 let mixMid = CIFilter.dissolveTransition()
                 mixMid.inputImage = nrOut
                 mixMid.targetImage = blurredMid
-                mixMid.time = min(0.72, midAmount * 0.62)
+                mixMid.time = min(0.36, smoothNorm * 0.34)
                 if let out = mixMid.outputImage { skin = out }
             }
         }
 
-        // 3. Coarse-band color/luminance evening (evens patchy redness & uneven shadow transitions)
-        let coarseAmount = max(0.0, min(1.0, Float((settings.skinEvenness * 0.65 + max(0, settings.skinCoarseBand) * 0.70) / 100.0)))
-        if coarseAmount > 0.01 {
+        // 2. Coarse Color Evening (subtle blotch neutralization, max 0.24 blend)
+        let coarseNorm = max(0.0, min(1.0, Float((settings.skinEvenness * 0.60 + max(0, settings.skinCoarseBand) * 0.65) / 100.0)))
+        if coarseNorm > 0.01 {
             let blurCoarse = CIFilter.gaussianBlur()
             blurCoarse.inputImage = skin.clampedToExtent()
-            blurCoarse.radius = max(4.5, resScale * (9.0 + coarseAmount * 13.0))
+            blurCoarse.radius = max(3.5, resScale * (6.5 + coarseNorm * 8.0))
             if let blurredCoarse = blurCoarse.outputImage?.cropped(to: extent) {
                 let mixCoarse = CIFilter.dissolveTransition()
                 mixCoarse.inputImage = skin
                 mixCoarse.targetImage = blurredCoarse
-                mixCoarse.time = min(0.42, coarseAmount * 0.36)
+                mixCoarse.time = min(0.24, coarseNorm * 0.22)
                 if let out = mixCoarse.outputImage { skin = out }
             }
         }
 
-        // 4. Re-inject Real High-Frequency Skin Pores & Micro-Texture!
-        //    Default (skinFineDetail == 0) restores ~68% natural pores when smoothing is active -> looks 100% real, never plastic!
-        if (midAmount > 0.01 || coarseAmount > 0.01 || abs(settings.skinFineDetail) > 1.0),
-           let hf = highFreqTexture {
-            let fineNorm = Float(settings.skinFineDetail / 100.0) // -1 ... +1
-            let baseRetention: Float = (midAmount > 0.01 || coarseAmount > 0.01) ? 0.68 : 0.0
-            let textureGain = max(0.0, min(1.35, baseRetention + fineNorm * 0.55))
-            if textureGain > 0.02 {
-                let scaleHF = CIFilter.colorMatrix()
-                scaleHF.inputImage = hf
-                scaleHF.rVector = CIVector(x: CGFloat(textureGain), y: 0, z: 0, w: 0)
-                scaleHF.gVector = CIVector(x: 0, y: CGFloat(textureGain), z: 0, w: 0)
-                scaleHF.bVector = CIVector(x: 0, y: 0, z: CGFloat(textureGain), w: 0)
-                scaleHF.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-                if let scaledHF = scaleHF.outputImage {
-                    let recombine = CIFilter.additionCompositing()
-                    recombine.inputImage = scaledHF
-                    recombine.backgroundImage = skin
-                    if let out = recombine.outputImage?.cropped(to: extent) {
-                        skin = out
-                    }
-                }
+        // 3. Crisp Micro-Pore & Real Texture Restoration (automatic when smoothing is active!)
+        let fineNorm = Float(settings.skinFineDetail / 100.0)
+        if smoothNorm > 0.05 || fineNorm > 0.02 {
+            let usm = CIFilter.unsharpMask()
+            usm.inputImage = skin.clampedToExtent()
+            usm.radius = max(0.8, resScale * 1.25)
+            // Automatically restore fine natural skin pores proportional to smoothing + user's fineDetail
+            let autoPoreRestore = smoothNorm * 0.42
+            let finalIntensity = max(0.0, min(1.15, autoPoreRestore + max(0.0, fineNorm) * 0.70))
+            if finalIntensity > 0.02 {
+                usm.intensity = finalIntensity
+                if let out = usm.outputImage?.cropped(to: extent) { skin = out }
+            }
+        } else if fineNorm < -0.02 {
+            let soft = CIFilter.gaussianBlur()
+            soft.inputImage = skin.clampedToExtent()
+            soft.radius = max(0.8, resScale * (-fineNorm) * 2.0)
+            if let blurred = soft.outputImage?.cropped(to: extent) {
+                let mix = CIFilter.dissolveTransition()
+                mix.inputImage = skin
+                mix.targetImage = blurred
+                mix.time = min(0.35, (-fineNorm) * 0.35)
+                if let out = mix.outputImage { skin = out }
             }
         }
 
-        // 5. Luminous, Clear Natural Tone ("Da trong tự nhiên") via soft midtone lift (protects highlights!)
+        // 4. Translucent Luminous Skin Lift ("Da trong tự nhiên")
         let brightShift = Float(settings.skinBrighten / 100.0)
         if abs(brightShift) > 0.01 {
             let curve = CIFilter.toneCurve()
             curve.inputImage = skin
-            let lift = CGFloat(brightShift) * 0.11
+            let lift = CGFloat(brightShift) * 0.10
             curve.point0 = CGPoint(x: 0.0, y: 0.0)
-            curve.point1 = CGPoint(x: 0.25, y: max(0.08, min(0.42, 0.25 + lift * 0.75)))
-            curve.point2 = CGPoint(x: 0.50, y: max(0.28, min(0.72, 0.50 + lift)))
-            curve.point3 = CGPoint(x: 0.75, y: max(0.58, min(0.92, 0.75 + lift * 0.65)))
+            curve.point1 = CGPoint(x: 0.25, y: max(0.10, min(0.40, 0.25 + lift * 0.75)))
+            curve.point2 = CGPoint(x: 0.50, y: max(0.30, min(0.70, 0.50 + lift)))
+            curve.point3 = CGPoint(x: 0.75, y: max(0.60, min(0.90, 0.75 + lift * 0.60)))
             curve.point4 = CGPoint(x: 1.0, y: 1.0)
             if let out = curve.outputImage { skin = out }
         }
 
-        let skinContrastVal = 1.0 + Float(settings.skinContrast / 100.0) * 0.28
-        let skinSatVal = 1.0 + Float(settings.skinSaturation / 100.0) * 0.35
+        let skinContrastVal = 1.0 + Float(settings.skinContrast / 100.0) * 0.26
+        let skinSatVal = 1.0 + Float(settings.skinSaturation / 100.0) * 0.32
         if abs(skinContrastVal - 1.0) > 0.01 || abs(skinSatVal - 1.0) > 0.01 {
             let cc = CIFilter.colorControls()
             cc.inputImage = skin
-            cc.contrast = max(0.65, min(1.40, skinContrastVal))
-            cc.saturation = max(0.50, min(1.50, skinSatVal))
+            cc.contrast = max(0.65, min(1.38, skinContrastVal))
+            cc.saturation = max(0.55, min(1.45, skinSatVal))
             if let out = cc.outputImage { skin = out }
         }
 
-        // 6. Sắc da tự nhiên (Hồng đào <-> Ấm mật ong)
+        // 5. Sắc da tự nhiên (Hồng đào <-> Ấm mật ong)
         if abs(settings.skinToneShift) > 1.0 {
             let shift = Float(settings.skinToneShift / 100.0)
             let tone = CIFilter.temperatureAndTint()
             tone.inputImage = skin
             tone.neutral = CIVector(x: 6500, y: 0)
             tone.targetNeutral = CIVector(
-                x: 6500 + CGFloat(shift * 720.0),
-                y: CGFloat(-shift * 20.0)
+                x: 6500 + CGFloat(shift * 620.0),
+                y: CGFloat(-shift * 16.0)
             )
             if let out = tone.outputImage { skin = out }
         }
 
-        // 7. Giảm quầng thâm / Vùng tối da & Giảm bóng dầu / Vùng sáng da
-        let shadowLift = Float((settings.skinDarkCircles * 0.70 + settings.skinShadows * 0.60) / 100.0)
-        let highlightControl = 1.0 - Float((settings.skinReduceShine * 0.55 - settings.skinHighlights * 0.40) / 100.0)
+        // 6. Quầng thâm / Vùng tối & Giảm bóng dầu
+        let shadowLift = Float((settings.skinDarkCircles * 0.65 + settings.skinShadows * 0.55) / 100.0)
+        let highlightControl = 1.0 - Float((settings.skinReduceShine * 0.50 - settings.skinHighlights * 0.35) / 100.0)
         if abs(shadowLift) > 0.01 || abs(highlightControl - 1.0) > 0.01 {
             let hs = CIFilter.highlightShadowAdjust()
             hs.inputImage = skin
-            hs.shadowAmount = max(-0.75, min(0.90, shadowLift))
-            hs.highlightAmount = max(0.40, min(1.0, highlightControl))
+            hs.shadowAmount = max(-0.70, min(0.85, shadowLift))
+            hs.highlightAmount = max(0.45, min(1.0, highlightControl))
             if let out = hs.outputImage { skin = out }
         }
 
-        // 8. Glow da nhẹ tự nhiên
         if settings.skinGlow > 1.0 {
             let bloom = CIFilter.bloom()
             bloom.inputImage = skin.clampedToExtent()
-            bloom.radius = max(3.0, resScale * 7.0)
-            bloom.intensity = Float(settings.skinGlow / 100.0) * 0.40
+            bloom.radius = max(2.5, resScale * 5.5)
+            bloom.intensity = Float(settings.skinGlow / 100.0) * 0.32
             if let bloomed = bloom.outputImage?.cropped(to: extent) {
                 let mix = CIFilter.dissolveTransition()
                 mix.inputImage = skin
                 mix.targetImage = bloomed
-                mix.time = Float(settings.skinGlow / 100.0) * 0.42
+                mix.time = Float(settings.skinGlow / 100.0) * 0.35
                 if let out = mix.outputImage { skin = out }
             }
         }
 
-        // 9. Triple-Precision Skin Mask:
-        //    [Accurate Person Mask] × [Photo-Calibrated Adaptive Skin LUT] × [Eye/Brow/Lip Protection Mask]
+        // 7. Triple-Precision Skin Mask (RMBG/Vision Person × Adaptive Skin LUT × Eye/Brow/Lip Protection + BiSeNet FaceParsing)
         let skinColorCube = CIFilter.colorCubeWithColorSpace()
         skinColorCube.inputImage = base
         skinColorCube.cubeDimension = Float(skinCubeDim)
@@ -1583,7 +1533,6 @@ final class ImageProcessor {
             }
         }
 
-        // Protect eyes, eyelashes, eyebrows, and lips from any smoothing!
         if let featureProtect = subject.faceFeatureExclusionMask {
             let multFeat = CIFilter.multiplyCompositing()
             multFeat.inputImage = combinedMask
@@ -1593,7 +1542,6 @@ final class ImageProcessor {
             }
         }
 
-        // Fuse BiSeNet Core ML 19-class neural skin mask (pixel-exact face + nose + neck, zero hair/eyes/lips/clothes!)
         if let neuralFaceSkin = subject.coreMLFaceSkinMask {
             let lighten = CIFilter.lightenBlendMode()
             lighten.inputImage = neuralFaceSkin
@@ -1603,7 +1551,7 @@ final class ImageProcessor {
             }
         }
 
-        let featherRadius = max(1.0, resScale * Float(settings.skinMaskFeather / 100.0) * 4.5)
+        let featherRadius = max(1.0, resScale * Float(settings.skinMaskFeather / 100.0) * 3.5)
         let feather = CIFilter.gaussianBlur()
         feather.inputImage = combinedMask.clampedToExtent()
         feather.radius = featherRadius
@@ -1627,165 +1575,304 @@ final class ImageProcessor {
         return maskedOut
     }
 
-    // MARK: - Anatomically Accurate AI Body & Face Reshape (Directional Bone-Aligned Warps)
+    // MARK: - 100% Localized Smooth 2D Elliptical Displacement Mesh (Zero Infinite Stripes! Zero Aspect-Ratio Squash!)
 
-    private func applyBump(
-        to image: CIImage,
-        extent: CGRect,
-        center: CGPoint,
-        radius: CGFloat,
-        scale: Float
-    ) -> CIImage {
-        guard abs(scale) > 0.004, radius > 6 else { return image }
-        let bump = CIFilter.bumpDistortion()
-        bump.inputImage = image.clampedToExtent()
-        bump.center = center
-        bump.radius = Float(radius)
-        bump.scale = max(-0.65, min(0.65, scale))
-        return bump.outputImage?.cropped(to: extent) ?? image
-    }
-
-    /// Directional linear pinch/bloat along `angle` (in radians) — pinches perpendicular to a limb or spine without squashing length!
-    private func applyLinearBump(
-        to image: CIImage,
-        extent: CGRect,
-        center: CGPoint,
-        radius: CGFloat,
-        angle: CGFloat,
-        scale: Float
-    ) -> CIImage {
-        guard abs(scale) > 0.004, radius > 6 else { return image }
-        guard let filter = CIFilter(name: "CIBumpDistortionLinear", parameters: [
-            kCIInputImageKey: image.clampedToExtent(),
-            kCIInputCenterKey: CIVector(cgPoint: center),
-            kCIInputRadiusKey: Float(radius),
-            kCIInputAngleKey: Float(angle),
-            kCIInputScaleKey: max(-0.65, min(0.65, scale))
-        ]) else {
-            return applyBump(to: image, extent: extent, center: center, radius: radius, scale: scale)
-        }
-        return filter.outputImage?.cropped(to: extent) ?? image
-    }
-
-    private func applyAIBodyAndFaceReshape(
+    private func applyLocalizedDisplacementReshape(
         base: CIImage,
         extent: CGRect,
         subject: SubjectAnalysisResult,
         settings: ColorSettings
     ) -> CIImage {
-        var warped = base
-        let minDim = min(extent.width, extent.height)
+        let w = extent.width
+        let h = extent.height
+        guard w > 16, h > 16 else { return base }
 
-        // --- A. NẮN DÁNG AI (Chính xác từng người, từng khớp xương, bán kính tỷ lệ cơ thể thật!) ---
+        let gridW = 192
+        let gridH = max(96, Int((Double(gridW) * Double(h / w)).rounded()))
+        let count = gridW * gridH
+        // Displacement in normalized image coordinates (dx, dy)
+        var dxGrid = [Float](repeating: 0, count: count)
+        var dyGrid = [Float](repeating: 0, count: count)
+
+        let invW = Float(1.0 / w)
+        let invH = Float(1.0 / h)
+
+        // Smooth C2-continuous localized elliptical directional pinch/expand:
+        // Strictly 0.0 outside the ellipse (rx, ry)! Never smears face or background!
+        // `strength > 0` = SLIM/PINCH inward along axis `angle`; `strength < 0` = EXPAND outward.
+        func addDirectionalEllipse(
+            center: CGPoint,
+            rx: CGFloat,
+            ry: CGFloat,
+            angle: CGFloat,
+            strength: Float
+        ) {
+            guard abs(strength) > 0.001, rx > 4, ry > 4 else { return }
+            let cx = Float(center.x) * invW
+            let cy = Float(center.y) * invH
+            let nrx = Float(rx) * invW
+            let nry = Float(ry) * invH
+            let cosA = Float(cos(angle))
+            let sinA = Float(sin(angle))
+            let maxR = max(nrx, nry)
+
+            let minGX = max(0, Int(((cx - maxR) * Float(gridW)).rounded(.down)))
+            let maxGX = min(gridW - 1, Int(((cx + maxR) * Float(gridW)).rounded(.up)))
+            let minGY = max(0, Int(((cy - maxR) * Float(gridH)).rounded(.down)))
+            let maxGY = min(gridH - 1, Int(((cy + maxR) * Float(gridH)).rounded(.up)))
+            guard minGX <= maxGX, minGY <= maxGY else { return }
+
+            for gy in minGY...maxGY {
+                let ny = (Float(gy) + 0.5) / Float(gridH)
+                let relY = ny - cy
+                for gx in minGX...maxGX {
+                    let nx = (Float(gx) + 0.5) / Float(gridW)
+                    let relX = nx - cx
+                    // Rotate into local ellipse frame (u along pinch axis, v perpendicular)
+                    let u = relX * cosA + relY * sinA
+                    let v = -relX * sinA + relY * cosA
+                    let nu = u / nrx
+                    let nv = v / nry
+                    let r2 = nu * nu + nv * nv
+                    if r2 < 1.0 {
+                        let falloff = (1.0 - r2) * (1.0 - r2)
+                        // Inverse-map sampling offset along pinch axis `u`:
+                        // positive strength samples farther from center -> visually pulls edges inward!
+                        let du = u * strength * falloff
+                        let idx = gy * gridW + gx
+                        dxGrid[idx] += du * cosA
+                        dyGrid[idx] += du * sinA
+                    }
+                }
+            }
+        }
+
+        // Smooth C2-continuous localized radial pinch/bloat (for Big Eyes, Head Shrink, Chest, Mouth, Pinch/Bloat brush)
+        // `strength > 0` = SLIM/PINCH; `strength < 0` = EXPAND/BLOAT.
+        func addRadialZone(
+            center: CGPoint,
+            radius: CGFloat,
+            strength: Float
+        ) {
+            guard abs(strength) > 0.001, radius > 4 else { return }
+            let cx = Float(center.x) * invW
+            let cy = Float(center.y) * invH
+            let nrx = Float(radius) * invW
+            let nry = Float(radius) * invH
+
+            let minGX = max(0, Int(((cx - nrx) * Float(gridW)).rounded(.down)))
+            let maxGX = min(gridW - 1, Int(((cx + nrx) * Float(gridW)).rounded(.up)))
+            let minGY = max(0, Int(((cy - nry) * Float(gridH)).rounded(.down)))
+            let maxGY = min(gridH - 1, Int(((cy + nry) * Float(gridH)).rounded(.up)))
+            guard minGX <= maxGX, minGY <= maxGY else { return }
+
+            for gy in minGY...maxGY {
+                let ny = (Float(gy) + 0.5) / Float(gridH)
+                let relY = ny - cy
+                let nv = relY / nry
+                for gx in minGX...maxGX {
+                    let nx = (Float(gx) + 0.5) / Float(gridW)
+                    let relX = nx - cx
+                    let nu = relX / nrx
+                    let r2 = nu * nu + nv * nv
+                    if r2 < 1.0 {
+                        let falloff = (1.0 - r2) * (1.0 - r2)
+                        let idx = gy * gridW + gx
+                        dxGrid[idx] += relX * strength * falloff
+                        dyGrid[idx] += relY * strength * falloff
+                    }
+                }
+            }
+        }
+
+        // Smooth localized directional push (for Smile corners & Manual Push brush)
+        func addPushZone(
+            center: CGPoint,
+            radius: CGFloat,
+            pushDX: Float,
+            pushDY: Float
+        ) {
+            guard radius > 4, (abs(pushDX) > 0.0002 || abs(pushDY) > 0.0002) else { return }
+            let cx = Float(center.x) * invW
+            let cy = Float(center.y) * invH
+            let nrx = Float(radius) * invW
+            let nry = Float(radius) * invH
+
+            let minGX = max(0, Int(((cx - nrx) * Float(gridW)).rounded(.down)))
+            let maxGX = min(gridW - 1, Int(((cx + nrx) * Float(gridW)).rounded(.up)))
+            let minGY = max(0, Int(((cy - nry) * Float(gridH)).rounded(.down)))
+            let maxGY = min(gridH - 1, Int(((cy + nry) * Float(gridH)).rounded(.up)))
+            guard minGX <= maxGX, minGY <= maxGY else { return }
+
+            for gy in minGY...maxGY {
+                let ny = (Float(gy) + 0.5) / Float(gridH)
+                let nv = (ny - cy) / nry
+                for gx in minGX...maxGX {
+                    let nx = (Float(gx) + 0.5) / Float(gridW)
+                    let nu = (nx - cx) / nrx
+                    let r2 = nu * nu + nv * nv
+                    if r2 < 1.0 {
+                        let falloff = (1.0 - r2) * (1.0 - r2)
+                        let idx = gy * gridW + gx
+                        // Inverse map: to visually push pixels by +(pushDX, pushDY), sample from -(pushDX, pushDY)
+                        dxGrid[idx] -= pushDX * falloff
+                        dyGrid[idx] -= pushDY * falloff
+                    }
+                }
+            }
+        }
+
+        // --- A. NẮN DÁNG AI (100% Localized Elliptical Body Warps — NEVER smears face or background!) ---
         for body in subject.bodies {
             let j = body.joints
-            let shW = body.shoulderWidth ?? (body.hipWidth.map { $0 * 1.25 }) ?? (body.torsoHeight.map { $0 * 0.65 }) ?? (minDim * 0.22)
+            let shW = body.shoulderWidth ?? (body.hipWidth.map { $0 * 1.22 }) ?? (body.torsoHeight.map { $0 * 0.55 }) ?? (min(w, h) * 0.18)
             let hipW = body.hipWidth ?? (shW * 0.85)
+            let torsoH = body.torsoHeight ?? (shW * 1.45)
             let spineAngle = body.torsoAngle
-            let crossSpineAngle = spineAngle + (.pi / 2.0) // Perpendicular to spine (horizontal width axis)
+            let crossSpine = spineAngle + (.pi / 2.0)
 
-            // 1. Vai (Shoulders — directional pinch along shoulder axis)
+            // 1. Thon gọn cả người (Slims ONLY the person's torso/body envelope — NEVER squishes the photo width!)
+            if abs(settings.bodySlim) > 0.5, let midHip = body.midHip, let midSh = body.midShoulder {
+                let s = Float(settings.bodySlim / 100.0) * 0.22
+                let bodyCenter = CGPoint(x: (midSh.x + midHip.x) * 0.5, y: midHip.y)
+                addDirectionalEllipse(
+                    center: bodyCenter,
+                    rx: max(shW, hipW) * 0.92,
+                    ry: torsoH * 1.25,
+                    angle: crossSpine,
+                    strength: s
+                )
+            }
+
+            // 2. Vai (Shoulders — localized ellipse strictly at shoulder joints, zero bleed to face!)
             if abs(settings.bodyShoulder) > 0.5, let lSh = j["leftShoulder"], let rSh = j["rightShoulder"] {
-                let s = Float(-settings.bodyShoulder / 100.0) * 0.26
+                let s = Float(settings.bodyShoulder / 100.0) * 0.26
                 let shAngle = atan2(rSh.y - lSh.y, rSh.x - lSh.x)
-                let r = shW * 0.36
-                warped = applyLinearBump(to: warped, extent: extent, center: lSh, radius: r, angle: shAngle, scale: s)
-                warped = applyLinearBump(to: warped, extent: extent, center: rSh, radius: r, angle: shAngle, scale: s)
+                addDirectionalEllipse(center: lSh, rx: shW * 0.34, ry: torsoH * 0.22, angle: shAngle, strength: s)
+                addDirectionalEllipse(center: rSh, rx: shW * 0.34, ry: torsoH * 0.22, angle: shAngle, strength: s)
             }
 
-            // 2. Ngực (Chest — anchored at true anatomical chest center)
-            if abs(settings.bodyChest) > 0.5, let chestCenter = body.chestCenter {
-                let s = Float(settings.bodyChest / 100.0) * 0.24
-                let r = shW * 0.44
-                warped = applyBump(to: warped, extent: extent, center: chestCenter, radius: r, scale: s)
+            // 3. Ngực (Chest — localized radial expand/contract)
+            if abs(settings.bodyChest) > 0.5, let chest = body.chestCenter {
+                let s = Float(-settings.bodyChest / 100.0) * 0.22
+                addRadialZone(center: chest, radius: shW * 0.42, strength: s)
             }
 
-            // 3. Eo (Waist — directional horizontal pinch perpendicular to spine! Does NOT squash height or elbows)
-            if abs(settings.waistSlim) > 0.5, let waistCenter = body.waistCenter {
-                let s = Float(-settings.waistSlim / 100.0) * 0.36
-                let r = max(shW, hipW) * 0.62
-                warped = applyLinearBump(to: warped, extent: extent, center: waistCenter, radius: r, angle: crossSpineAngle, scale: s)
+            // 4. Eo (Waist — strictly localized horizontal pinch at waistCenter, rx = 0.72*shW, ry = 0.36*torsoH)
+            if abs(settings.waistSlim) > 0.5, let waist = body.waistCenter {
+                let s = Float(settings.waistSlim / 100.0) * 0.34
+                addDirectionalEllipse(
+                    center: waist,
+                    rx: max(shW, hipW) * 0.74,
+                    ry: torsoH * 0.38,
+                    angle: crossSpine,
+                    strength: s
+                )
             }
 
-            // 4. Hông (Hips — directional horizontal expand/contract at detected hip joints)
-            if abs(settings.bodyHips) > 0.5, let lHip = j["leftHip"], let rHip = j["rightHip"] {
-                let s = Float(settings.bodyHips / 100.0) * 0.28
-                let r = hipW * 0.54
-                warped = applyLinearBump(to: warped, extent: extent, center: lHip, radius: r, angle: crossSpineAngle, scale: s)
-                warped = applyLinearBump(to: warped, extent: extent, center: rHip, radius: r, angle: crossSpineAngle, scale: s)
+            // 5. Hông (Hips — localized horizontal expand/contract at hips)
+            if abs(settings.bodyHips) > 0.5, let midHip = body.midHip {
+                let s = Float(-settings.bodyHips / 100.0) * 0.26
+                addDirectionalEllipse(
+                    center: midHip,
+                    rx: max(shW, hipW) * 0.78,
+                    ry: torsoH * 0.34,
+                    angle: crossSpine,
+                    strength: s
+                )
             }
 
-            // 5. Bắp tay (Arms — strictly perpendicular to each upper-arm bone shoulder->elbow!)
+            // 6. Bắp tay (Arms — strictly perpendicular to shoulder->elbow bone, bounded by arm length!)
             if abs(settings.bodyArms) > 0.5 {
-                let s = Float(-settings.bodyArms / 100.0) * 0.30
+                let s = Float(settings.bodyArms / 100.0) * 0.28
                 if let lSh = j["leftShoulder"], let lEl = j["leftElbow"] {
                     let len = hypot(lEl.x - lSh.x, lEl.y - lSh.y)
                     if len > 12 {
                         let pt = CGPoint(x: lSh.x + (lEl.x - lSh.x) * 0.45, y: lSh.y + (lEl.y - lSh.y) * 0.45)
-                        let perpAngle = atan2(lEl.y - lSh.y, lEl.x - lSh.x) + (.pi / 2.0)
-                        let r = min(len * 0.34, shW * 0.30)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(lEl.y - lSh.y, lEl.x - lSh.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.32, shW * 0.26), ry: len * 0.44, angle: perp, strength: s)
                     }
                 }
                 if let rSh = j["rightShoulder"], let rEl = j["rightElbow"] {
                     let len = hypot(rEl.x - rSh.x, rEl.y - rSh.y)
                     if len > 12 {
                         let pt = CGPoint(x: rSh.x + (rEl.x - rSh.x) * 0.45, y: rSh.y + (rEl.y - rSh.y) * 0.45)
-                        let perpAngle = atan2(rEl.y - rSh.y, rEl.x - rSh.x) + (.pi / 2.0)
-                        let r = min(len * 0.34, shW * 0.30)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(rEl.y - rSh.y, rEl.x - rSh.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.32, shW * 0.26), ry: len * 0.44, angle: perp, strength: s)
                     }
                 }
             }
 
-            // 6. Đùi (Thighs — strictly perpendicular to each thigh bone hip->knee! Zero distortion on half-body shots)
+            // 7. Đùi (Thighs — strictly perpendicular to hip->knee bone!)
             if abs(settings.bodyThighs) > 0.5 {
-                let s = Float(-settings.bodyThighs / 100.0) * 0.30
+                let s = Float(settings.bodyThighs / 100.0) * 0.28
                 if let lh = j["leftHip"], let lk = j["leftKnee"] {
                     let len = hypot(lk.x - lh.x, lk.y - lh.y)
                     if len > 16 {
                         let pt = CGPoint(x: lh.x + (lk.x - lh.x) * 0.45, y: lh.y + (lk.y - lh.y) * 0.45)
-                        let perpAngle = atan2(lk.y - lh.y, lk.x - lh.x) + (.pi / 2.0)
-                        let r = min(len * 0.34, hipW * 0.50)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(lk.y - lh.y, lk.x - lh.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.34, hipW * 0.46), ry: len * 0.46, angle: perp, strength: s)
                     }
                 }
                 if let rh = j["rightHip"], let rk = j["rightKnee"] {
                     let len = hypot(rk.x - rh.x, rk.y - rh.y)
                     if len > 16 {
                         let pt = CGPoint(x: rh.x + (rk.x - rh.x) * 0.45, y: rh.y + (rk.y - rh.y) * 0.45)
-                        let perpAngle = atan2(rk.y - rh.y, rk.x - rh.x) + (.pi / 2.0)
-                        let r = min(len * 0.34, hipW * 0.50)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(rk.y - rh.y, rk.x - rh.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.34, hipW * 0.46), ry: len * 0.46, angle: perp, strength: s)
                     }
                 }
             }
 
-            // 7. Bắp chân (Calves — strictly perpendicular to each shin bone knee->ankle!)
+            // 8. Bắp chân (Calves — strictly perpendicular to knee->ankle bone!)
             if abs(settings.bodyCalves) > 0.5 {
-                let s = Float(-settings.bodyCalves / 100.0) * 0.28
+                let s = Float(settings.bodyCalves / 100.0) * 0.26
                 if let lk = j["leftKnee"], let la = j["leftAnkle"] {
                     let len = hypot(la.x - lk.x, la.y - lk.y)
                     if len > 14 {
                         let pt = CGPoint(x: lk.x + (la.x - lk.x) * 0.38, y: lk.y + (la.y - lk.y) * 0.38)
-                        let perpAngle = atan2(la.y - lk.y, la.x - lk.x) + (.pi / 2.0)
-                        let r = min(len * 0.28, hipW * 0.36)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(la.y - lk.y, la.x - lk.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.26, hipW * 0.34), ry: len * 0.42, angle: perp, strength: s)
                     }
                 }
                 if let rk = j["rightKnee"], let ra = j["rightAnkle"] {
                     let len = hypot(ra.x - rk.x, ra.y - rk.y)
                     if len > 14 {
                         let pt = CGPoint(x: rk.x + (ra.x - rk.x) * 0.38, y: rk.y + (ra.y - rk.y) * 0.38)
-                        let perpAngle = atan2(ra.y - rk.y, ra.x - rk.x) + (.pi / 2.0)
-                        let r = min(len * 0.28, hipW * 0.36)
-                        warped = applyLinearBump(to: warped, extent: extent, center: pt, radius: r, angle: perpAngle, scale: s)
+                        let perp = atan2(ra.y - rk.y, ra.x - rk.x) + (.pi / 2.0)
+                        addDirectionalEllipse(center: pt, rx: min(len * 0.26, hipW * 0.34), ry: len * 0.42, angle: perp, strength: s)
                     }
                 }
             }
         }
 
-        // --- B. NẮN MẶT & THU NHỎ ĐẦU AI (76 điểm mốc thật cho từng khuôn mặt, tự xoay theo độ nghiêng đầu) ---
+        // 9. Kéo dài chân (In-Frame Smooth Vertical Leg Stretch — NEVER changes image aspect ratio or squishes width!)
+        if abs(settings.legStretch) > 0.5 {
+            let stretchFactor = Float(settings.legStretch / 100.0) * 0.16
+            // Anchor hipY in normalized CIImage bottom-left Y (0 = bottom, 1 = top)
+            var hipNormY: Float = Float(1.0 - settings.legLinePosition)
+            if let primaryHip = subject.bodies.first?.midHip {
+                let detectedNormY = Float(primaryHip.y / h)
+                if detectedNormY >= 0.18 && detectedNormY <= 0.72 {
+                    hipNormY = detectedNormY
+                }
+            }
+            for gy in 0..<gridH {
+                let ny = (Float(gy) + 0.5) / Float(gridH)
+                if ny < hipNormY {
+                    // Smooth stretch below hips: 0 at hip line, peaking smoothly through legs
+                    let t = (hipNormY - ny) / max(0.05, hipNormY) // 0 at hip -> 1 at bottom
+                    let smoothT = t * t * (3.0 - 2.0 * t)
+                    // Positive dy samples slightly higher (toward hip) -> stretches leg region downward smoothly
+                    let dy = stretchFactor * hipNormY * smoothT * 0.65
+                    for gx in 0..<gridW {
+                        dyGrid[gy * gridW + gx] += dy
+                    }
+                }
+            }
+        }
+
+        // --- B. NẮN MẶT & THU NHỎ ĐẦU AI (76 điểm mốc thật, 100% localized!) ---
         for face in subject.faces {
             let fr = face.rect
             let fw = fr.width
@@ -1793,121 +1880,133 @@ final class ImageProcessor {
             let roll = face.rollAngle
             let contour = face.contour
 
-            // 8. Thu nhỏ đầu (Head Shrink)
             if abs(settings.headShrink) > 0.5 {
-                let headCenter = CGPoint(x: fr.midX, y: fr.midY + fh * 0.14)
-                let headRadius = max(fw, fh) * 0.96
-                warped = applyBump(
-                    to: warped,
-                    extent: extent,
-                    center: headCenter,
-                    radius: headRadius,
-                    scale: Float(-settings.headShrink / 100.0) * 0.22
-                )
+                let headCenter = CGPoint(x: fr.midX, y: fr.midY + fh * 0.12)
+                addRadialZone(center: headCenter, radius: max(fw, fh) * 0.88, strength: Float(settings.headShrink / 100.0) * 0.18)
             }
 
-            // Thon mặt (Cheek slimming using exact left/right cheek contour points)
             if abs(settings.faceSlim) > 0.5 {
-                let s = Float(-settings.faceSlim / 100.0) * 0.26
+                let s = Float(settings.faceSlim / 100.0) * 0.24
                 let lCheek = contour.count >= 15 ? contour[2] : CGPoint(x: fr.minX + fw * 0.14, y: fr.minY + fh * 0.44)
                 let rCheek = contour.count >= 15 ? contour[contour.count - 3] : CGPoint(x: fr.maxX - fw * 0.14, y: fr.minY + fh * 0.44)
-                warped = applyLinearBump(to: warped, extent: extent, center: lCheek, radius: fw * 0.42, angle: roll, scale: s)
-                warped = applyLinearBump(to: warped, extent: extent, center: rCheek, radius: fw * 0.42, angle: roll, scale: s)
+                addDirectionalEllipse(center: lCheek, rx: fw * 0.34, ry: fh * 0.30, angle: roll, strength: s)
+                addDirectionalEllipse(center: rCheek, rx: fw * 0.34, ry: fh * 0.30, angle: roll, strength: s)
             }
 
-            // Hàm (Jaw slimming using exact mandibular jaw contour points)
             if abs(settings.faceJaw) > 0.5 {
-                let s = Float(-settings.faceJaw / 100.0) * 0.28
+                let s = Float(settings.faceJaw / 100.0) * 0.26
                 let lJaw = contour.count >= 15 ? contour[4] : CGPoint(x: fr.minX + fw * 0.22, y: fr.minY + fh * 0.22)
                 let rJaw = contour.count >= 15 ? contour[contour.count - 5] : CGPoint(x: fr.maxX - fw * 0.22, y: fr.minY + fh * 0.22)
-                warped = applyLinearBump(to: warped, extent: extent, center: lJaw, radius: fw * 0.36, angle: roll, scale: s)
-                warped = applyLinearBump(to: warped, extent: extent, center: rJaw, radius: fw * 0.36, angle: roll, scale: s)
+                addDirectionalEllipse(center: lJaw, rx: fw * 0.30, ry: fh * 0.24, angle: roll, strength: s)
+                addDirectionalEllipse(center: rJaw, rx: fw * 0.30, ry: fh * 0.24, angle: roll, strength: s)
             }
 
-            // Cằm (Chin tip using exact center contour point)
             if abs(settings.faceChin) > 0.5 {
-                let s = Float(settings.faceChin / 100.0) * 0.24
+                let s = Float(-settings.faceChin / 100.0) * 0.22
                 let chinPt = contour.count >= 9 ? contour[contour.count / 2] : CGPoint(x: fr.midX, y: fr.minY + fh * 0.08)
-                warped = applyLinearBump(to: warped, extent: extent, center: chinPt, radius: fw * 0.34, angle: roll + (.pi / 2.0), scale: s)
+                addDirectionalEllipse(center: chinPt, rx: fh * 0.24, ry: fw * 0.30, angle: roll + (.pi / 2.0), strength: s)
             }
 
-            // Trán (Forehead)
             if abs(settings.faceForehead) > 0.5 {
-                let s = Float(-settings.faceForehead / 100.0) * 0.22
+                let s = Float(settings.faceForehead / 100.0) * 0.20
                 let fhPt = CGPoint(x: fr.midX, y: fr.maxY - fh * 0.06)
-                warped = applyLinearBump(to: warped, extent: extent, center: fhPt, radius: fw * 0.48, angle: roll + (.pi / 2.0), scale: s)
+                addDirectionalEllipse(center: fhPt, rx: fh * 0.26, ry: fw * 0.44, angle: roll + (.pi / 2.0), strength: s)
             }
 
-            // Mắt to (Big Eyes — centered on exact eye polygons)
             if abs(settings.faceBigEyes) > 0.5 {
-                let s = Float(settings.faceBigEyes / 100.0) * 0.30
-                let r = max(fw * 0.16, face.eyeDistance * 0.42)
-                if let lEye = face.leftEyeCenter {
-                    warped = applyBump(to: warped, extent: extent, center: lEye, radius: r, scale: s)
-                }
-                if let rEye = face.rightEyeCenter {
-                    warped = applyBump(to: warped, extent: extent, center: rEye, radius: r, scale: s)
-                }
+                let s = Float(-settings.faceBigEyes / 100.0) * 0.26
+                let r = max(fw * 0.15, face.eyeDistance * 0.40)
+                if let lEye = face.leftEyeCenter { addRadialZone(center: lEye, radius: r, strength: s) }
+                if let rEye = face.rightEyeCenter { addRadialZone(center: rEye, radius: r, strength: s) }
             }
 
-            // Thon mũi (Slim Nose — horizontal pinch across exact nose wings)
             if abs(settings.faceSlimNose) > 0.5, let nosePt = face.noseCenter {
-                let s = Float(-settings.faceSlimNose / 100.0) * 0.30
-                warped = applyLinearBump(to: warped, extent: extent, center: nosePt, radius: fw * 0.22, angle: roll, scale: s)
+                let s = Float(settings.faceSlimNose / 100.0) * 0.26
+                addDirectionalEllipse(center: nosePt, rx: fw * 0.20, ry: fh * 0.18, angle: roll, strength: s)
             }
 
-            // Miệng (Mouth size)
             if abs(settings.faceMouth) > 0.5, let mouthPt = face.mouthCenter {
-                let s = Float(settings.faceMouth / 100.0) * 0.26
-                warped = applyBump(to: warped, extent: extent, center: mouthPt, radius: fw * 0.25, scale: s)
+                let s = Float(-settings.faceMouth / 100.0) * 0.24
+                addRadialZone(center: mouthPt, radius: fw * 0.22, strength: s)
             }
 
-            // Nụ cười (Smile — lifts exact left & right outer lip corners!)
-            if abs(settings.faceSmile) > 0.5 {
-                let s = Float(settings.faceSmile / 100.0) * 0.22
+            if abs(settings.faceSmile) > 0.5,
+               let lCorner = face.mouthLeftCorner,
+               let rCorner = face.mouthRightCorner {
+                let lift = Float(settings.faceSmile / 100.0) * Float(fh * 0.045) * invH
                 let r = fw * 0.16
-                if let lCorner = face.mouthLeftCorner, let rCorner = face.mouthRightCorner {
-                    warped = applyBump(
-                        to: warped,
-                        extent: extent,
-                        center: CGPoint(x: lCorner.x, y: lCorner.y + fh * 0.045),
-                        radius: r,
-                        scale: s
-                    )
-                    warped = applyBump(
-                        to: warped,
-                        extent: extent,
-                        center: CGPoint(x: rCorner.x, y: rCorner.y + fh * 0.045),
-                        radius: r,
-                        scale: s
-                    )
-                }
+                addPushZone(center: lCorner, radius: r, pushDX: 0, pushDY: lift)
+                addPushZone(center: rCorner, radius: r, pushDX: 0, pushDY: lift)
             }
         }
 
         // --- C. CỌ NẮN TAY THỦ CÔNG (Liquify Strokes) ---
+        let minDim = min(w, h)
         for stroke in settings.liquifyStrokes {
-            let cx = extent.minX + CGFloat(stroke.x) * extent.width
-            let cy = extent.minY + CGFloat(stroke.y) * extent.height
+            let center = CGPoint(x: CGFloat(stroke.x) * w, y: CGFloat(stroke.y) * h)
             let r = max(12.0, minDim * CGFloat(stroke.radius))
             let str = Float(stroke.strength)
-
             switch stroke.kind {
-            case 0: // Đẩy (Push along drag vector)
-                let tx = cx + CGFloat(stroke.dx) * extent.width
-                let ty = cy + CGFloat(stroke.dy) * extent.height
-                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: -str * 0.30)
-                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: tx, y: ty), radius: r, scale: str * 0.30)
-            case 1: // Thu (Pinch)
-                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: -str * 0.36)
-            default: // Phồng (Bloat)
-                warped = applyBump(to: warped, extent: extent, center: CGPoint(x: cx, y: cy), radius: r, scale: str * 0.36)
+            case 0: // Đẩy
+                addPushZone(center: center, radius: r, pushDX: Float(stroke.dx) * str * 0.75, pushDY: Float(stroke.dy) * str * 0.75)
+            case 1: // Thu
+                addRadialZone(center: center, radius: r, strength: str * 0.34)
+            default: // Phồng
+                addRadialZone(center: center, radius: r, strength: -str * 0.34)
             }
         }
 
-        // --- D. GIỮ NỀN AI (Background Preservation using accurate dilated Vision Person Mask) ---
+        // --- D. Build 32-bit Linear Float Displacement Texture (Zero Gamma Shift, Zero Banding!) ---
+        let maxDispPixels: Float = Float(max(w, h)) * 0.14
+        let scaleXToNorm = Float(w) / maxDispPixels
+        let scaleYToNorm = Float(h) / maxDispPixels
+
+        var rgbaFloat = [Float](repeating: 0.5, count: count * 4)
+        var hasNonZero = false
+        for i in 0..<count {
+            let dx = dxGrid[i]
+            let dy = dyGrid[i]
+            if abs(dx) > 1e-5 || abs(dy) > 1e-5 {
+                hasNonZero = true
+            }
+            let rVal = max(0.0, min(1.0, 0.5 + dx * scaleXToNorm))
+            let gVal = max(0.0, min(1.0, 0.5 + dy * scaleYToNorm))
+            let baseIdx = i * 4
+            rgbaFloat[baseIdx] = rVal
+            rgbaFloat[baseIdx + 1] = gVal
+            rgbaFloat[baseIdx + 2] = 0.5
+            rgbaFloat[baseIdx + 3] = 1.0
+        }
+
+        guard hasNonZero else { return base }
+
+        let dispData = rgbaFloat.withUnsafeBytes { Data($0) }
+        // `colorSpace: nil` ensures Core Image treats 0.5 as exact neutral linear 0.5 (no sRGB gamma shift!)
+        let rawDispCI = CIImage(
+            bitmapData: dispData,
+            bytesPerRow: gridW * 4 * MemoryLayout<Float>.size,
+            size: CGSize(width: gridW, height: gridH),
+            format: .RGBAf,
+            colorSpace: nil
+        )
+        let scaledDisp = rawDispCI
+            .transformed(by: CGAffineTransform(
+                scaleX: w / CGFloat(gridW),
+                y: h / CGFloat(gridH)
+            ))
+            .cropped(to: extent)
+
+        guard let dispFilter = CIFilter(name: "CIDisplacementDistortion", parameters: [
+            kCIInputImageKey: base.clampedToExtent(),
+            "inputDisplacementImage": scaledDisp,
+            kCIInputScaleKey: maxDispPixels
+        ]), let warped = dispFilter.outputImage?.cropped(to: extent) else {
+            return base
+        }
+
+        // --- E. GIỮ NỀN AI (Background Preservation) ---
         let preserveRatio = Float(max(0.0, min(1.0, settings.reshapePreserveBg / 100.0)))
-        if preserveRatio > 0.02, let personMask = subject.personMask {
+        if preserveRatio > 0.02, abs(settings.legStretch) < 0.5, let personMask = subject.personMask {
             let dilate = CIFilter.morphologyMaximum()
             dilate.inputImage = personMask.clampedToExtent()
             dilate.radius = Float(max(5.0, minDim * 0.022))
@@ -1924,9 +2023,7 @@ final class ImageProcessor {
             protected.maskImage = softMask
 
             if let maskedResult = protected.outputImage?.cropped(to: extent) {
-                if preserveRatio >= 0.98 {
-                    return maskedResult
-                }
+                if preserveRatio >= 0.98 { return maskedResult }
                 let mix = CIFilter.dissolveTransition()
                 mix.inputImage = warped
                 mix.targetImage = maskedResult
@@ -1936,42 +2033,6 @@ final class ImageProcessor {
         }
 
         return warped
-    }
-
-    private func applyGeometricBodyReshape(
-        image: UIImage,
-        bodySlim: Double,
-        legStretch: Double,
-        legLinePosition: Double
-    ) -> UIImage {
-        guard let cg = image.cgImage else { return image }
-        let origW = CGFloat(cg.width)
-        let origH = CGFloat(cg.height)
-
-        let widthFactor = CGFloat(1.0 - bodySlim * 0.12)
-        let newW = max(1, (origW * widthFactor).rounded())
-
-        let splitRatio = CGFloat(max(0.30, min(0.85, legLinePosition)))
-        let splitY = (origH * splitRatio).rounded()
-        let topH = splitY
-        let origBottomH = origH - splitY
-        let stretchedBottomH = (origBottomH * CGFloat(1.0 + legStretch * 0.24)).rounded()
-        let newH = max(1, topH + stretchedBottomH)
-
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: newW, height: newH), format: format)
-
-        return renderer.image { _ in
-            if let topCG = cg.cropping(to: CGRect(x: 0, y: 0, width: origW, height: topH)) {
-                UIImage(cgImage: topCG).draw(in: CGRect(x: 0, y: 0, width: newW, height: topH))
-            }
-            if origBottomH > 0,
-               let bottomCG = cg.cropping(to: CGRect(x: 0, y: splitY, width: origW, height: origBottomH)) {
-                UIImage(cgImage: bottomCG).draw(in: CGRect(x: 0, y: topH, width: newW, height: stretchedBottomH))
-            }
-        }
     }
 
     private func applyCropAndRotate(image: UIImage, quarters: Int, flipH: Bool, aspectIndex: Int) -> UIImage {

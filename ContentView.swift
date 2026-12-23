@@ -80,6 +80,81 @@ struct SavedUserPreset: Identifiable, Codable {
     let settings: ColorSettings
 }
 
+final class RealtimeRenderCoordinator {
+    static let shared = RealtimeRenderCoordinator()
+    private let renderQueue = DispatchQueue(label: "com.internal.autocolor.render", qos: .userInteractive)
+    private let aiQueue = DispatchQueue(label: "com.internal.autocolor.ai", qos: .utility)
+    private let lock = NSLock()
+    private var latestToken: Int = 0
+    private var cachedSourceKey: ObjectIdentifier?
+    private var cachedProxy: UIImage?
+
+    private init() {}
+
+    func proxy(for original: UIImage) -> UIImage {
+        let key = ObjectIdentifier(original)
+        lock.lock()
+        if cachedSourceKey == key, let existing = cachedProxy {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let built = ImageProcessor.shared.makePreviewProxy(from: original, maxSide: 1280.0)
+        lock.lock()
+        cachedSourceKey = key
+        cachedProxy = built
+        lock.unlock()
+        return built
+    }
+
+    func prewarmAI(for original: UIImage, completion: @escaping (SubjectAnalysisResult) -> Void) {
+        aiQueue.async {
+            let p = self.proxy(for: original)
+            let analysis = ImageProcessor.shared.analyzeSubject(for: p)
+            DispatchQueue.main.async {
+                completion(analysis)
+            }
+        }
+    }
+
+    func schedulePreviewRender(
+        original: UIImage,
+        settings: ColorSettings,
+        lut: CubeLUTData?,
+        completion: @escaping (UIImage, SubjectAnalysisResult) -> Void
+    ) {
+        lock.lock()
+        latestToken += 1
+        let myToken = latestToken
+        lock.unlock()
+
+        renderQueue.async {
+            self.lock.lock()
+            let current = self.latestToken
+            self.lock.unlock()
+            guard myToken == current else { return }
+
+            let p = self.proxy(for: original)
+            let (rendered, subject) = ImageProcessor.shared.render(
+                image: p,
+                settings: settings,
+                lut: lut,
+                allowAnalysis: false
+            )
+
+            self.lock.lock()
+            let stillLatest = (myToken == self.latestToken)
+            self.lock.unlock()
+            guard stillLatest else { return }
+
+            DispatchQueue.main.async {
+                completion(rendered, subject)
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var tetherManager = CameraTetherManager()
 
@@ -196,6 +271,7 @@ struct ContentView: View {
             .onChange(of: currentIndex) { _ in
                 resetZoom()
                 refreshPreview()
+                prewarmCurrentPhotoAI()
             }
             .sheet(isPresented: $showDocumentPicker) {
                 DocumentPickerView { url in
@@ -1657,22 +1733,14 @@ struct ContentView: View {
     private func handleCapturedPhoto(_ image: UIImage, fileName: String) {
         loadedImages.append(image)
         currentIndex = loadedImages.count - 1
+        refreshPreview()
+        prewarmCurrentPhotoAI()
 
-        let appliedSettings = tetherManager.autoApplyPreset ? settings : .default
-        let appliedLUT = tetherManager.autoApplyPreset ? activeLUT : nil
-        let shouldAutoSave = tetherManager.autoSaveToPhotos
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (rendered, subject) = ImageProcessor.shared.render(image: image, settings: appliedSettings, lut: appliedLUT)
-            DispatchQueue.main.async {
-                self.previewImage = rendered
-                self.aiSubjectDetected = subject.hasPerson
-                self.aiFaceDetected = subject.hasFace
-                self.lastSubjectAnalysis = subject
-                self.detectedSceneSummary = subject.sceneSummary
-                self.aiEngineBadge = subject.aiEngineLabel
-            }
-            if shouldAutoSave {
+        if tetherManager.autoSaveToPhotos {
+            let appliedSettings = tetherManager.autoApplyPreset ? settings : .default
+            let appliedLUT = tetherManager.autoApplyPreset ? activeLUT : nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (rendered, _) = ImageProcessor.shared.render(image: image, settings: appliedSettings, lut: appliedLUT)
                 self.saveSingleRenderedToPhotos(rendered)
             }
         }
@@ -1703,6 +1771,22 @@ struct ContentView: View {
                 currentIndex = 0
                 resetZoom()
                 refreshPreview()
+                prewarmCurrentPhotoAI()
+            }
+        }
+    }
+
+    private func prewarmCurrentPhotoAI() {
+        guard let original = currentOriginal else { return }
+        RealtimeRenderCoordinator.shared.prewarmAI(for: original) { subject in
+            guard self.currentOriginal === original else { return }
+            self.aiSubjectDetected = subject.hasPerson
+            self.aiFaceDetected = subject.hasFace
+            self.lastSubjectAnalysis = subject
+            self.detectedSceneSummary = subject.sceneSummary
+            self.aiEngineBadge = subject.aiEngineLabel
+            if self.settings.hasAnyRegionalAIAdjustment || self.settings.hasAnySkinAdjustment || self.settings.hasAnyReshapeAdjustment {
+                self.refreshPreview()
             }
         }
     }
@@ -1718,10 +1802,14 @@ struct ContentView: View {
         }
         let currentSettings = settings
         let currentLUT = activeLUT
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (rendered, subject) = ImageProcessor.shared.render(image: original, settings: currentSettings, lut: currentLUT)
-            DispatchQueue.main.async {
-                self.previewImage = rendered
+        RealtimeRenderCoordinator.shared.schedulePreviewRender(
+            original: original,
+            settings: currentSettings,
+            lut: currentLUT
+        ) { rendered, subject in
+            guard self.currentOriginal === original else { return }
+            self.previewImage = rendered
+            if subject.imageExtent != .zero {
                 self.aiSubjectDetected = subject.hasPerson
                 self.aiFaceDetected = subject.hasFace
                 self.lastSubjectAnalysis = subject
