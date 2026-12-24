@@ -10,22 +10,19 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
-      - path: Resources
-        type: folder
-        optional: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.internal.autocolor
         PRODUCT_NAME: AutoColorInternal
-        MARKETING_VERSION: "1.4.0"
-        CURRENT_PROJECT_VERSION: "14"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "18"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Ứng dụng cần quyền truy cập thư viện ảnh để mở và chỉnh màu ảnh."
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu ảnh đã chỉnh màu vào thư viện Photos."
-        INFOPLIST_KEY_NSCameraUsageDescription: "Ứng dụng cần quyền kết nối máy ảnh ngoài qua cáp USB để nhận ảnh chụp trực tiếp."
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Ứng dụng cần quyền truy cập thư viện ảnh để mở và duyệt ảnh."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu các ảnh bạn chọn vào thư viện Photos."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Ứng dụng cần quyền kết nối máy ảnh Fujifilm qua cáp USB để nhận ảnh chụp trực tiếp."
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO

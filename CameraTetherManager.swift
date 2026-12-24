@@ -15,6 +15,7 @@ final class CameraTetherManager: NSObject, ObservableObject {
     @Published var autoSaveToPhotos: Bool = false
 
     var onNewPhotoCaptured: ((UIImage, String) -> Void)?
+    var onNewPhotoDataCaptured: ((UIImage, String, Data) -> Void)?
 
     private var deviceBrowser: ICDeviceBrowser?
     private var activeCamera: ICCameraDevice?
@@ -313,7 +314,9 @@ final class CameraTetherManager: NSObject, ObservableObject {
                     self.lastFileName = name
                     self.statusText = String(format: "Đã nhận ảnh mới (%.1f MB)", sizeMB)
                     self.debugLog = String(format: "OK m%d #0x%08X (%.1f MB)", tryMode, handle, sizeMB)
+                    let exifData = self.extractRawJPEGData(from: payload) ?? payload
                     self.onNewPhotoCaptured?(image, name)
+                    self.onNewPhotoDataCaptured?(image, name, exifData)
                 }
 
                 if deleteAfter {
@@ -331,6 +334,37 @@ final class CameraTetherManager: NSObject, ObservableObject {
     }
 
     // MARK: - Smart Decoder (JPEG + Fujifilm .RAF Embedded Full-Res JPEG + PTP Wrapper Fallback)
+
+    private func extractRawJPEGData(from data: Data) -> Data? {
+        // If Fujifilm .RAF container, slice the embedded full-res JPEG (keeps complete Fujifilm EXIF)
+        let magic = Data("FUJIFILMCCD-RAW ".utf8)
+        if let magicRange = data.range(of: magic, options: [], in: 0..<min(data.count, 1024)) {
+            let base = magicRange.lowerBound
+            if data.count >= base + 92 {
+                let jpegOffset = data.withUnsafeBytes { raw in
+                    Int(UInt32(bigEndian: raw.load(fromByteOffset: base + 84, as: UInt32.self)))
+                }
+                let jpegLength = data.withUnsafeBytes { raw in
+                    Int(UInt32(bigEndian: raw.load(fromByteOffset: base + 88, as: UInt32.self)))
+                }
+                let start = base + jpegOffset
+                let end = start + jpegLength
+                if jpegLength > 1000, start >= base, end <= data.count {
+                    return data.subdata(in: start..<end)
+                }
+            }
+        }
+        // Standard JPEG/HEIC/PNG or embedded JPEG marker
+        if data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+            return data
+        }
+        let soi = Data([0xFF, 0xD8, 0xFF])
+        let searchLimit = min(data.count, 262_144)
+        if let startRange = data.range(of: soi, options: [], in: 0..<searchLimit) {
+            return data.subdata(in: startRange.lowerBound..<data.count)
+        }
+        return data
+    }
 
     private func decodeImage(from data: Data) -> UIImage? {
         if let direct = UIImage(data: data) {
@@ -425,7 +459,9 @@ final class CameraTetherManager: NSObject, ObservableObject {
                     self.lastFileName = fileName
                     self.statusText = "Đã nhận: \(fileName)"
                     self.debugLog = "File OK: \(fileName)"
+                    let exifData = self.extractRawJPEGData(from: data) ?? data
                     self.onNewPhotoCaptured?(image, fileName)
+                    self.onNewPhotoDataCaptured?(image, fileName, exifData)
                 }
             } else {
                 DispatchQueue.main.async {
