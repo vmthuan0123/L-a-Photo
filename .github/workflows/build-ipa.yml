@@ -22,7 +22,7 @@ jobs:
         run: |
           rm -rf Sources
           mkdir -p Sources
-          for f in AutoColorInternalApp.swift CameraTetherManager.swift PhotoItem.swift ContentView.swift; do
+          for f in AutoColorInternalApp.swift CameraTetherManager.swift PhotoItem.swift LocalPhotoServer.swift ContentView.swift; do
             if [ -f "$f" ]; then
               cp "$f" Sources/
             else
