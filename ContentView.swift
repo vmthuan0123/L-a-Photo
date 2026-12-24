@@ -5,6 +5,7 @@ import UIKit
 
 struct ContentView: View {
     @StateObject private var tether = CameraTetherManager()
+    @StateObject private var qrServer = LocalPhotoServer()
 
     @State private var photos: [CapturedPhoto] = []
     @State private var selectedIDs: Set<UUID> = []
@@ -15,6 +16,7 @@ struct ContentView: View {
 
     // Sheets & pickers
     @State private var showCameraSheet: Bool = false
+    @State private var showQRSheet: Bool = false
     @State private var showPhotoPicker: Bool = false
     @State private var pickerItems: [PhotosPickerItem] = []
 
@@ -84,18 +86,41 @@ struct ContentView: View {
                         .foregroundStyle(Color.white)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showCameraSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: tether.isConnected ? "camera.fill" : "camera")
-                            if tether.isConnected {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 7, height: 7)
+                    HStack(spacing: 12) {
+                        Button {
+                            syncQRServerPhotos()
+                            if !qrServer.isRunning {
+                                qrServer.start(photos: currentQRPhotos())
+                            } else {
+                                qrServer.refreshNetworkInterfaces()
                             }
+                            showQRSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "qrcode")
+                                    .font(.headline)
+                                if qrServer.isRunning {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 6, height: 6)
+                                }
+                            }
+                            .foregroundStyle(qrServer.isRunning ? Color.green : Color.white)
                         }
-                        .foregroundStyle(tether.isConnected ? Color.green : Color.orange)
+
+                        Button {
+                            showCameraSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: tether.isConnected ? "camera.fill" : "camera")
+                                if tether.isConnected {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 7, height: 7)
+                                }
+                            }
+                            .foregroundStyle(tether.isConnected ? Color.green : Color.orange)
+                        }
                     }
                 }
             }
@@ -115,6 +140,17 @@ struct ContentView: View {
             cameraControlSheet
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showQRSheet) {
+            qrShareSheet
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .onChange(of: photos) { _, _ in
+            syncQRServerPhotos()
+        }
+        .onChange(of: selectedIDs) { _, _ in
+            syncQRServerPhotos()
         }
         .sheet(isPresented: $showShareSheet) {
             ShareActivityView(items: shareItems)
@@ -509,6 +545,170 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Xong") { showCameraSheet = false }
+                }
+            }
+        }
+    }
+
+    // MARK: - QR Client Share Sheet
+
+    private func currentQRPhotos() -> [CapturedPhoto] {
+        if qrServer.shareOnlySelected && !selectedIDs.isEmpty {
+            return photos.filter { selectedIDs.contains($0.id) }
+        }
+        return photos
+    }
+
+    private func syncQRServerPhotos() {
+        qrServer.updatePhotos(currentQRPhotos())
+    }
+
+    private var qrShareSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    if let urlStr = qrServer.shareURLString,
+                       let qrImg = LocalPhotoServer.generateQRCodeImage(from: urlStr) {
+                        VStack(spacing: 12) {
+                            Image(uiImage: qrImg)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 230, height: 230)
+                                .padding(14)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+
+                            Text(urlStr)
+                                .font(.callout.monospaced().bold())
+                                .foregroundStyle(Color.orange)
+                                .textSelection(.enabled)
+
+                            Text("Khách quét mã QR bằng Camera điện thoại để xem lưới ảnh, phóng to, chọn ảnh và tải trực tiếp về máy.")
+                                .font(.caption)
+                                .foregroundStyle(Color.gray)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 44))
+                                .foregroundStyle(Color.orange)
+                            Text("Chưa thấy mạng Wi-Fi hoặc Điểm phát sóng")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(Color.white)
+                            Text("Hãy nối iPhone với Wi-Fi chung hoặc bật Điểm truy cập cá nhân (Personal Hotspot) để khách kết nối vào iPhone của bạn, sau đó bấm Làm mới mạng.")
+                                .font(.caption)
+                                .foregroundStyle(Color.gray)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                        }
+                        .padding(.vertical, 28)
+                    }
+
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("Phạm vi ảnh chia sẻ")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.white)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { qrServer.shareOnlySelected },
+                                set: { newVal in
+                                    qrServer.shareOnlySelected = newVal
+                                    syncQRServerPhotos()
+                                }
+                            )) {
+                                Text("Tất cả (\(photos.count))").tag(false)
+                                Text("Đã chọn (\(selectedIDs.count))").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 210)
+                        }
+
+                        if qrServer.availableEndpoints.count > 1 {
+                            HStack {
+                                Text("Mạng đang phát")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.white)
+                                Spacer()
+                                Picker("Mạng", selection: $qrServer.selectedEndpointID) {
+                                    ForEach(qrServer.availableEndpoints) { ep in
+                                        Text(ep.label).tag(ep.id)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .tint(Color.orange)
+                            }
+                        }
+
+                        HStack {
+                            Text("Trạng thái")
+                                .font(.caption)
+                                .foregroundStyle(Color.gray)
+                            Spacer()
+                            Text(qrServer.statusText)
+                                .font(.caption.bold())
+                                .foregroundStyle(qrServer.isRunning ? Color.green : Color.orange)
+                        }
+
+                        HStack {
+                            Text("Lượt khách mở trang")
+                                .font(.caption)
+                                .foregroundStyle(Color.gray)
+                            Spacer()
+                            Text("\(qrServer.clientVisitCount)")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.white)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14))
+
+                    HStack(spacing: 12) {
+                        Button {
+                            qrServer.refreshNetworkInterfaces()
+                            syncQRServerPhotos()
+                        } label: {
+                            Label("Làm mới mạng", systemImage: "arrow.clockwise")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color(white: 0.20), in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(Color.white)
+                        }
+
+                        Button {
+                            if qrServer.isRunning {
+                                qrServer.stop()
+                            } else {
+                                qrServer.start(photos: currentQRPhotos())
+                            }
+                        } label: {
+                            Label(qrServer.isRunning ? "Tắt chia sẻ QR" : "Bật chia sẻ QR", systemImage: qrServer.isRunning ? "stop.circle.fill" : "play.circle.fill")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(qrServer.isRunning ? Color.red.opacity(0.85) : Color.orange, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(qrServer.isRunning ? Color.white : Color.black)
+                        }
+                    }
+
+                    Text("Mẹo chụp ngoài trời không có Wi-Fi: Bật Điểm truy cập cá nhân (Personal Hotspot) trên iPhone này để khách bắt sóng rồi quét mã QR — tải ảnh gốc cực nhanh, không tốn 4G.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.gray)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                }
+                .padding(16)
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("Mã QR cho khách tải ảnh")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") { showQRSheet = false }
                 }
             }
         }

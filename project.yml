@@ -14,8 +14,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.internal.autocolor
         PRODUCT_NAME: AutoColorInternal
-        MARKETING_VERSION: "2.0.0"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "2.1.0"
+        CURRENT_PROJECT_VERSION: "19"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -24,5 +24,6 @@ targets:
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Ứng dụng cần quyền truy cập thư viện ảnh để mở và duyệt ảnh."
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu các ảnh bạn chọn vào thư viện Photos."
         INFOPLIST_KEY_NSCameraUsageDescription: "Ứng dụng cần quyền kết nối máy ảnh Fujifilm qua cáp USB để nhận ảnh chụp trực tiếp."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Ứng dụng cần quyền mạng cục bộ để tạo mã QR cho khách quét xem và tải ảnh trực tiếp."
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
